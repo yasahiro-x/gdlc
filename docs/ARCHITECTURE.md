@@ -95,5 +95,5 @@ One embed with image, video, archive and housekeeping counts, space saved and du
 | `stdin=DEVNULL` / `-nostdin` for converters that could prompt | A password or overwrite prompt would hang forever |
 | 7zz output decoded with `errors="replace"` | Archive names may be in legacy codepages |
 | `PYTHONUNBUFFERED=1` | Live output in `docker logs` |
-| `as_completed` with progress counters | Makes stalls visible |
+| `_progress`: a timer thread prints a plain line every 30 s | Readable in log viewers; keeps appearing during a long video |
 | Python 3.12 base image | `mojimoji` has no prebuilt wheel for 3.13 |

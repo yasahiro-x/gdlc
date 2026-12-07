@@ -13,6 +13,9 @@ import urllib.request
 import urllib.error
 import csv
 import unicodedata
+import threading
+from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -33,6 +36,8 @@ pyvips.cache_set_max(0)
 
 # All logical processors but two, so the machine stays usable.
 WORKERS = max(1, (os.cpu_count() or 4) - 2)
+
+PROGRESS_INTERVAL_SECONDS = 30
 
 _katsu = cutlet.Cutlet()
 _katsu.use_foreign_spelling = False  # plain romaji, not the English word a loanword came from
@@ -335,21 +340,60 @@ def convert_single_image(file: Path) -> tuple[int, int] | None:
         return None
 
 
+@contextmanager
+def _progress(label: str, total: int):
+    """Prints a progress line every PROGRESS_INTERVAL_SECONDS, and once at the end. Plain
+    new lines, so it reads correctly in a log viewer. A timer thread prints it, so it keeps
+    appearing during one long video. Yields tick(converted), to call once per file."""
+    done = missed = 0
+    start = time.monotonic()
+    finished = threading.Event()
+
+    def report():
+        elapsed = time.monotonic() - start
+        left = str(timedelta(seconds=round(elapsed / done * (total - done)))) if done else "?"
+        filled = 20 * done // total
+        print(
+            f"{label} [{'#' * filled}{'-' * (20 - filled)}] {100 * done // total:3d}%  {done}/{total} | "
+            f"{timedelta(seconds=round(elapsed))} elapsed, {left} left | {missed} not converted\n",
+            end="", flush=True,  # one write, so worker threads can't split the line
+        )
+
+    def tick(converted: bool):
+        nonlocal done, missed
+        done += 1
+        missed += not converted
+
+    def run():
+        while not finished.wait(PROGRESS_INTERVAL_SECONDS):
+            report()
+
+    timer = threading.Thread(target=run, daemon=True)
+    if total:
+        timer.start()
+    try:
+        yield tick
+    finally:
+        if total:
+            finished.set()
+            timer.join()
+            report()
+
+
 def convert_images_to_avif(files: list[Path]) -> list[tuple[int, int] | None]:
     """Converts images to AVIF and deletes the originals. Returns each file's
     (old_size, new_size) in bytes, or None where it wasn't converted."""
     total = len(files)
     print(f"Converting {total} images to avif ({WORKERS} workers)...")
     results = [None] * total
-    with ThreadPoolExecutor(max_workers=WORKERS) as executor:
+    with _progress("Images", total) as tick, ThreadPoolExecutor(max_workers=WORKERS) as executor:
         future_to_index = {executor.submit(convert_single_image, f): i for i, f in enumerate(files)}
         # as_completed (not map/submission order) so progress reflects real completion
         # order - if this stalls, whatever's missing from the count is the file that's
         # stuck, not just the next one in the original list.
-        for done, future in enumerate(as_completed(future_to_index), 1):
+        for future in as_completed(future_to_index):
             results[future_to_index[future]] = future.result()
-            if done % 50 == 0 or done == total:
-                print(f"  ...{done}/{total} images processed")
+            tick(future.result() is not None)
     return results
 
 
@@ -449,9 +493,11 @@ def convert_and_delete_to_webm(path: Path) -> list[tuple[int, int] | None]:
     total = len(tasks)
     print(f"Converting {total} videos to webm...")
     results = []
-    for i, file in enumerate(tasks, 1):
-        print(f"[{i}/{total}] {file}")
-        results.append(convert_single_video(file, common_args))
+    with _progress("Videos", total) as tick:
+        for i, file in enumerate(tasks, 1):
+            print(f"[{i}/{total}] {file}")
+            results.append(convert_single_video(file, common_args))
+            tick(results[-1] is not None)
     return results
 
 

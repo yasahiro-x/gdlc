@@ -73,6 +73,16 @@ There are no command-line arguments.
 - Image conversion applies EXIF rotation, converts to sRGB, flattens transparency onto white and strips metadata.
 - Nothing is overwritten, including names differing only in letter case: if a name is taken, the new file or folder gets `_2`, `_3` and so on.
 
+## Progress
+
+While images and videos convert, a line like this is added to the log every 30 seconds, and once when the stage ends:
+
+```
+Images [############--------]  60%  1008/1680 | 0:09:12 elapsed, 0:06:08 left | 2 not converted
+```
+
+"Not converted" counts failures and deliberate skips. The time left is estimated from the file count, so it is rough when file sizes differ a lot. Per-file messages are still printed.
+
 ## Renaming
 
 | Before | After |

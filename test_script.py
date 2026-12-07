@@ -1,8 +1,11 @@
 """Tests for file safety and renaming. Run: python -m unittest
 pyvips, cutlet, 7zz and ffmpeg are faked, so only the file handling is tested."""
+import contextlib
+import io
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -158,6 +161,25 @@ class FileHandlingTests(unittest.TestCase):
         (self.dir / "p\udcff.jpg").write_text("x")
         script.sanitize_filenames(self.dir)
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["p_.jpg", "p__2.jpg"])
+
+    def test_progress_line_repeats_while_a_file_is_slow(self):
+        out = io.StringIO()
+        with mock.patch.object(script, "PROGRESS_INTERVAL_SECONDS", 0.01), contextlib.redirect_stdout(out):
+            with script._progress("Videos", 2) as tick:
+                tick(False)
+                time.sleep(0.1)
+                tick(True)
+        lines = out.getvalue().splitlines()
+        self.assertGreater(len(lines), 2)
+        self.assertIn(" 50%  1/2 |", lines[0])
+        self.assertIn("100%  2/2 |", lines[-1])
+        self.assertTrue(lines[-1].endswith("1 not converted"))
+
+    def test_progress_prints_nothing_for_no_files(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), script._progress("Images", 0):
+            pass
+        self.assertEqual(out.getvalue(), "")
 
     def extract(self, code: int, output: bytes, writes: bool):
         def sevenzip(cmd, **_):
