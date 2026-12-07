@@ -21,6 +21,7 @@ State as of 2026-12-07. Several items are intended behaviour.
 - An archive whose own name is not valid UTF-8 is printed before names are sanitised, which would likely stop the run with `UnicodeEncodeError`.
 - A failed rename in `sanitize_filenames` is not caught and stops the run.
 - ffmpeg has no timeout.
+- In the Docker image, videos or GIFs smaller than 64 pixels on a side fail to convert (the original is kept).
 - A run killed mid-conversion can leave an empty or partial output next to the original; the next run then writes to a `_2` name.
 - `send_discord_report` catches only `URLError`/`HTTPError`; a malformed webhook URL raises.
 - The placeholder check skips `.jpeg`.
@@ -33,14 +34,12 @@ State as of 2026-12-07. Several items are intended behaviour.
 - Other non-Latin scripts are not transliterated. In names that also contain Latin text they are dropped; `gdlc_renames.tsv` keeps the old name.
 - Folder names are not renamed.
 
-## Not yet verified
+## Verification
 
-- The Docker image has not been built with the current `Dockerfile` and requirements.
-- Truncation detection, colour profiles, BMP and video conversion were checked on generated files with `libvips` 8.18 and `ffmpeg` 9.1 on Windows. The Docker image uses an older `ffmpeg` (Debian bookworm).
-- Archive extraction has not been run with real `7zz` since the changes.
-- Images and renaming were run on Windows with real `libvips` and `cutlet`, but with a stand-in for `mojimoji`.
+- The CI smoke test runs the built image on generated JPG, BMP, PNG, MP4, ZIP and Japanese-named files. It has no audio, subtitles, GIF, 7z, animated or truncated inputs, and does not check Discord.
+- Truncation detection, colour profiles, audio tracks and subtitle skipping were checked with `ffmpeg` 9.1 on Windows, not with the image's older `ffmpeg` 5.1.
 
 ## Project
 
-- Tests fake `pyvips`, `cutlet`, `7zz` and `ffmpeg`; there is no end-to-end test.
+- Unit tests fake `pyvips`, `cutlet`, `7zz` and `ffmpeg`; only the CI smoke test uses the real tools.
 - Dependencies unpinned.
