@@ -31,7 +31,8 @@ DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 # cache so it doesn't accumulate handles/memory over a long run.
 pyvips.cache_set_max(0)
 
-WORKERS = min(os.cpu_count() or 4, 8)
+# All logical processors but two, so the machine stays usable.
+WORKERS = max(1, (os.cpu_count() or 4) - 2)
 
 _katsu = cutlet.Cutlet()
 _katsu.use_foreign_spelling = False  # plain romaji, not the English word a loanword came from
