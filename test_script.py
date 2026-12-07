@@ -1,0 +1,238 @@
+"""Tests for file safety and renaming. Run: python -m unittest
+pyvips, cutlet, 7zz and ffmpeg are faked, so only the file handling is tested."""
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+
+class FakeImage:
+    interpretation = "srgb"
+
+    def __init__(self, source: Path):
+        self.source = source
+
+    def get_typeof(self, name):
+        return 0
+
+    def autorot(self):
+        return self
+
+    def hasalpha(self):
+        return False
+
+    def heifsave(self, out, **_):
+        data = self.source.read_text()
+        if data == "bad":
+            raise RuntimeError("bad image")
+        Path(out).write_text(data)
+
+
+sys.modules["pyvips"] = types.SimpleNamespace(
+    cache_set_max=lambda n: None,
+    Error=Exception,
+    Image=types.SimpleNamespace(new_from_file=lambda p, **_: FakeImage(Path(p))),
+)
+# Fake romaji: just enough to show which text was handed to cutlet.
+ROMAJI = {"\u591c\u306e": "Yoru no", "\u3042": "A", "\u6771\u4eac": "Tokyo"}
+
+
+class FakeCutlet:
+    def romaji(self, text):
+        return ROMAJI[text]
+
+
+sys.modules["cutlet"] = types.SimpleNamespace(Cutlet=FakeCutlet)
+import script
+
+
+class FileHandlingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        # Test files are brand new; switch off the "still being written" skip.
+        patch = mock.patch.object(script, "_STABLE_AGE_SECONDS", -10**9)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def make(self, name: str, data: str | None = None) -> Path:
+        path = self.dir / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(name if data is None else data, encoding="utf-8")
+        return path
+
+    def files(self) -> dict[str, str]:
+        return {
+            p.relative_to(self.dir).as_posix(): p.read_text(encoding="utf-8")
+            for p in self.dir.rglob("*") if p.is_file()
+        }
+
+    def test_same_stem_images_keep_every_output(self):
+        self.make("a.avif")
+        script.convert_images_to_avif([self.make("a.png"), self.make("a.webp")])
+        files = self.files()
+        self.assertEqual(files.pop("a.avif"), "a.avif")
+        self.assertEqual(sorted(files), ["a_2.avif", "a_3.avif"])
+        self.assertEqual(sorted(files.values()), ["a.png", "a.webp"])
+
+    def test_failed_image_keeps_existing_avif(self):
+        self.make("a.avif")
+        self.assertIsNone(script.convert_single_image(self.make("a.png", "bad")))
+        self.assertEqual(self.files(), {"a.avif": "a.avif", "a.png": "bad"})
+
+    def test_animated_png_is_left_alone(self):
+        chunk = b"\x00\x00\x00\x00acTL\x00\x00\x00\x00"
+        source = self.dir / "a.png"
+        source.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk)
+        self.assertIsNone(script.convert_single_image(source))
+        self.assertEqual([p.name for p in self.dir.iterdir()], ["a.png"])
+
+    def test_video_output_never_replaces_or_removes_existing_webm(self):
+        self.make("a.webm")
+        source = self.make("a.mp4")
+        for code in (1, 0):
+            def ffmpeg(cmd, **_):
+                if cmd[0] == "ffprobe":
+                    return subprocess.CompletedProcess(cmd, 0, b"")
+                Path(cmd[-1]).write_text("new")
+                return subprocess.CompletedProcess(cmd, code, b"")
+
+            with mock.patch.object(script.subprocess, "run", ffmpeg):
+                script.convert_single_video(source, [])
+        self.assertEqual(self.files(), {"a.webm": "a.webm", "a_2.webm": "new"})
+
+    def test_shortened_video_output_is_rejected(self):
+        source = self.make("a.mkv")
+
+        def tools(cmd, **_):
+            if cmd[0] == "ffmpeg":
+                Path(cmd[-1]).write_text("new")
+                out = b""
+            elif "format=duration" in cmd:
+                out = b"6.0\n" if cmd[-1].endswith(".mkv") else b"2.0\n"
+            else:
+                out = b""
+            return subprocess.CompletedProcess(cmd, 0, out)
+
+        with mock.patch.object(script.subprocess, "run", tools):
+            self.assertIsNone(script.convert_single_video(source, []))
+        self.assertEqual(self.files(), {"a.mkv": "a.mkv"})
+
+    def test_video_with_subtitles_is_left_alone(self):
+        source = self.make("a.mkv")
+        probe = lambda cmd, **_: subprocess.CompletedProcess(cmd, 0, b"2\n")
+        with mock.patch.object(script.subprocess, "run", probe):
+            self.assertIsNone(script.convert_single_video(source, []))
+        self.assertEqual(self.files(), {"a.mkv": "a.mkv"})
+
+    def test_recently_written_files_are_not_converted(self):
+        image, video = self.make("a.png"), self.make("b.mp4")
+        with mock.patch.object(script, "_STABLE_AGE_SECONDS", 3600), \
+                mock.patch.object(script.subprocess, "run", side_effect=AssertionError):
+            self.assertIsNone(script.convert_single_image(image))
+            self.assertIsNone(script.convert_single_video(video, []))
+        self.assertEqual(self.files(), {"a.png": "a.png", "b.mp4": "b.mp4"})
+
+    def test_partly_extracted_archive_is_kept(self):
+        self.make("a.zip")
+        self.assertEqual(self.extract(2, b"Data Error", writes=True), (0, 1))
+        self.assertEqual(self.files(), {"a.zip.partial": "a.zip", "a/keep.txt": "from archive"})
+
+    def test_rename_respects_case_insensitive_folders(self):
+        self.make("a 1.webp")
+        self.make("A_01.webp")
+        self.make("b 1 OF 3.webp")
+        script.rename_media_files(self.dir, {".webp"})
+        files = self.files()
+        del files[script.RENAME_LOG]
+        self.assertEqual(files, {
+            "A_01.webp": "A_01.webp", "a_01_2.webp": "a 1.webp", "b_01_OF_03.webp": "b 1 OF 3.webp",
+        })
+
+    def test_repaired_name_keeps_its_extension(self):
+        self.make("p_.jpg")
+        (self.dir / "p\udcff.jpg").write_text("x")
+        script.sanitize_filenames(self.dir)
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["p_.jpg", "p__2.jpg"])
+
+    def extract(self, code: int, output: bytes, writes: bool):
+        def sevenzip(cmd, **_):
+            if writes:
+                (Path(cmd[-1][2:]) / "keep.txt").write_text("from archive")
+            return subprocess.CompletedProcess(cmd, code, output)
+
+        with mock.patch.object(script.subprocess, "run", sevenzip):
+            return script.unzip_files(self.dir)
+
+    def test_unreadable_archive_leaves_existing_folder_and_itself(self):
+        for code, output in ((2, b"Wrong password"), (2, b"Data Error")):
+            self.make("a.zip")
+            self.make("a/keep.txt", "mine")
+            self.assertEqual(self.extract(code, output, writes=False), (0, 1))
+            self.assertEqual(self.files(), {"a.zip": "a.zip", "a/keep.txt": "mine"})
+
+    def test_extraction_does_not_overwrite_existing_folder(self):
+        self.make("a.zip")
+        self.make("a/keep.txt", "mine")
+        self.assertEqual(self.extract(0, b"", writes=True), (1, 0))
+        self.assertEqual(self.files(), {"a/keep.txt": "mine", "a_2/keep.txt": "from archive"})
+
+    def test_rename_never_overwrites(self):
+        self.make("a(1).webp")
+        self.make("a_1_.webp")
+        script.rename_media_files(self.dir, {".webp"})
+        files = self.files()
+        del files[script.RENAME_LOG]
+        self.assertEqual(sorted(files.values()), ["a(1).webp", "a_1_.webp"])
+
+    def test_non_latin_name_without_kana_is_kept(self):
+        names = ("한.webp", "東京.webp")  # Korean, kanji only
+        for name in names:
+            self.make(name)
+        script.rename_media_files(self.dir, {".webp"})
+        self.assertEqual(self.files(), {n: n for n in names})
+
+    def test_n_of_m_page_numbers_are_padded(self):
+        cases = {
+            "a 1 of 34.webp": "a_01_of_34.webp",
+            "b (2 of 5).webp": "b_02_of_05.webp",
+            "c 7 of 120.webp": "c_007_of_120.webp",
+            "d_10_of_34.webp": "d_10_of_34.webp",
+            "3 of 9.webp": "03_of_09.webp",
+        }
+        for name in cases:
+            self.make(name)
+        script.rename_media_files(self.dir, {".webp"})
+        files = self.files()
+        files.pop(script.RENAME_LOG)
+        self.assertEqual(files, {new: old for old, new in cases.items()})
+
+    def test_kanji_mixed_with_ascii_is_romanized(self):
+        self.make("東京_01.webp", "x")
+        script.rename_media_files(self.dir, {".webp"})
+        files = self.files()
+        del files[script.RENAME_LOG]
+        self.assertEqual(files, {"Tokyo_01.webp": "x"})
+
+    def test_japanese_name_is_romanized_and_logged(self):
+        self.make("sub/夜の_p1.webp", "x")
+        self.make("sub/あ.webp", "y")
+        self.make("sub/A.webp", "taken")
+        script.rename_media_files(self.dir, {".webp"})
+        files = self.files()
+        log = files.pop(script.RENAME_LOG).splitlines()
+        self.assertEqual(
+            files, {"sub/Yoru_no_01.webp": "x", "sub/A_2.webp": "y", "sub/A.webp": "taken"}
+        )
+        self.assertEqual(
+            sorted(log),
+            sorted(["sub/夜の_p1.webp\tsub/Yoru_no_01.webp", "sub/あ.webp\tsub/A_2.webp"]),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

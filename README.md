@@ -1,0 +1,98 @@
+# gdlc
+
+A one-shot batch job that shrinks a media collection **in place**. It extracts archives, removes placeholder and corrupt images, converts images to AVIF and videos to WebM (AV1 + Opus), tidies filenames (Japanese to romaji), deletes empty folders, and can post a summary to Discord.
+
+> **Warning: this is destructive.** Originals and archives are deleted after processing, and image conversion is lossy. Run it only on files you have a backup of. See [Known issues](docs/KNOWN_ISSUES.md).
+
+## Quick start
+
+Build the image:
+
+```powershell
+docker build -t gdlc .
+```
+
+Run it against a folder, which is mounted at `/data`:
+
+```powershell
+docker run --rm -v "D:\path\to\media:/data" gdlc
+```
+
+With a Discord report:
+
+```powershell
+docker run --rm -v "D:\path\to\media:/data" -e DISCORD_WEBHOOK_URL="<webhook url>" gdlc
+```
+
+To rebuild with the newest dependencies, bypass the cached pip layer (bash syntax):
+
+```bash
+docker build --build-arg CACHEBUST=$(date +%s) -t gdlc .
+```
+
+## Configuration
+
+There are no command-line arguments.
+
+| Setting | How | Default |
+|---|---|---|
+| Target folder | `curdir` in `script.py` | `/data` |
+| Discord report | `DISCORD_WEBHOOK_URL` env var | unset (report skipped) |
+| AVIF quality | `AVIF_QUALITY` constant | 55 |
+| Image worker threads | `WORKERS` constant | CPU count, max 8 |
+| libvips threads per operation | `VIPS_CONCURRENCY` env var | `1` |
+
+## What it does to your files
+
+| Input | Result | Original |
+|---|---|---|
+| `.zip`, `.7z` | Extracted into a new folder named after the archive | Deleted if extracted cleanly; kept as `.partial` if there were errors |
+| `.jpg`, `.png`, `.webp` exactly 1200x630 | Treated as placeholders | Deleted |
+| `.jpg`, `.png`, `.webp` in an unrecognised format, older than 60 s | Treated as corrupt | Deleted |
+| `.jpg`, `.jpeg`, `.png`, `.webp`, `.tif`, `.tiff`, `.bmp` | AVIF, quality 55, full colour | Deleted |
+| Animated WebP or PNG, multi-page TIFF | Not converted | Kept |
+| `.gif`, `.avi`, `.m4v`, `.mp4`, `.mov`, `.mkv`, `.wmv`, `.flv`, `.mpg`, `.mpeg`, `.3gp` | WebM, fitted within 2560x1440 | Deleted |
+| `.avif`, `.webp`, `.webm` | Renamed | Content unchanged |
+| Empty folders | Removed | |
+
+- Other types (`.heic`, `.jxl`, `.ts`, `.rar` and so on) are left alone.
+- Existing `.avif` and `.webm` files are not re-encoded.
+- Images and videos changed in the last 60 s are skipped until a later run.
+- Videos with subtitles are not converted. All audio tracks are kept, downmixed to stereo.
+- Embedded colour profiles are applied (converted to sRGB) before metadata is removed.
+- Image conversion applies EXIF rotation, converts to sRGB, flattens transparency onto white and strips metadata.
+- Nothing is overwritten, including names differing only in letter case: if a name is taken, the new file or folder gets `_2`, `_3` and so on.
+
+## Renaming
+
+| Before | After |
+|---|---|
+| `art p1.webp` | `art_01.webp` |
+| `book 1 of 34.webp` | `book_01_of_34.webp` |
+| `東京の夜.webp` | `Tokyo_no_yoru.webp` |
+| `東京_01.webp` | `Tokyo_01.webp` |
+| `東京.webp` | unchanged (kanji only) |
+
+Japanese names are transliterated if they contain kana, or kanji mixed with Latin letters or digits. Readings can be wrong, especially for names. Every rename is appended to `gdlc_renames.tsv` in the target folder (old path, tab, new path).
+
+## Migrating an existing collection
+
+Existing `.webp` files are converted to AVIF. On a 1680-image test set this reduced 392 MB to 167 MB (measured with half-colour AVIF; full colour, the current setting, was about 2 points of the original size larger in sampling). It took about 25 minutes on Windows with 8 workers. See [Image quality](docs/QUALITY.md) before deleting your backup.
+
+## Running without Docker
+
+You need Python 3.10 to 3.12, `pip install -r requirements.txt`, and `ffmpeg` (with `libsvtav1` and `libopus`) and `7zz` on `PATH`. Edit `curdir` first. Newer Python versions may need a C++ compiler to install `mojimoji`, a dependency of `cutlet`.
+
+## Tests
+
+No extra dependencies needed, because the converters and `cutlet` are faked:
+
+```powershell
+python -m unittest
+```
+
+## More
+
+- [Architecture](docs/ARCHITECTURE.md): pipeline, functions and design decisions
+- [Image quality](docs/QUALITY.md): how the AVIF setting was chosen
+- [Known issues](docs/KNOWN_ISSUES.md): risks, limitations and what is untested

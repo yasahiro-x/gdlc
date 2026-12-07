@@ -1,0 +1,3 @@
+pyvips[binary]
+cutlet
+unidic-lite

@@ -1,0 +1,740 @@
+import os
+
+# Parallelism already comes from our own ThreadPoolExecutors; without this, libvips
+# additionally spins up its own per-operation thread pool (default size = CPU count)
+# inside *each* worker thread, oversubscribing the CPU by up to max_workers x nproc.
+# Must be set before `import pyvips` - libvips reads it once, at library init.
+os.environ.setdefault("VIPS_CONCURRENCY", "1")
+
+import subprocess
+import time
+import json
+import urllib.request
+import urllib.error
+import csv
+import unicodedata
+from pathlib import Path
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import pyvips
+import cutlet
+import re
+import shutil
+
+curdir = Path("/data")
+
+# Enables the end-of-run Discord summary (see send_discord_report). Optional -
+# if unset, the report is skipped and the run still completes normally.
+DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
+
+# Batches can run into the thousands of files in a single process; cap the operation
+# cache so it doesn't accumulate handles/memory over a long run.
+pyvips.cache_set_max(0)
+
+WORKERS = min(os.cpu_count() or 4, 8)
+
+_katsu = cutlet.Cutlet()
+_katsu.use_foreign_spelling = False  # plain romaji, not the English word a loanword came from
+
+# Old/new names of every rename, appended to this file in the target folder.
+RENAME_LOG = "gdlc_renames.tsv"
+
+
+def build_file_index(path: Path, extensions: set[str]) -> dict[str, list[Path]]:
+    """Single recursive walk of path, bucketing files by lowercase suffix."""
+    index: dict[str, list[Path]] = defaultdict(list)
+    for dirpath, _, filenames in os.walk(path):
+        for name in filenames:
+            ext = os.path.splitext(name)[1].lower()
+            if ext in extensions:
+                index[ext].append(Path(dirpath) / name)
+    return index
+
+
+def sanitize_filenames(path: Path) -> int:
+    """Renames files/dirs whose names contain bytes that aren't valid UTF-8 (surrogate-escaped
+    by the OS on decode - common mojibake from archives extracted with the wrong codepage).
+    Left alone, these crash pyvips/ffmpeg/print as soon as the name is re-encoded to UTF-8.
+    Returns the count of renamed entries."""
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(path, topdown=False):
+        for name in dirnames + filenames:
+            try:
+                name.encode("utf-8")
+            except UnicodeEncodeError:
+                old = Path(dirpath) / name
+                fixed = name.encode("utf-8", "surrogateescape").decode("utf-8", "replace").replace("�", "_")
+                new = old.with_name(fixed)
+                stem, suffix = os.path.splitext(fixed) if name in filenames else (fixed, "")
+                n = 2
+                while new.exists():
+                    new = old.with_name(f"{stem}_{n}{suffix}")
+                    n += 1
+                old.rename(new)
+                print(f"Sanitised filename: {old} -> {new}")
+                count += 1
+    return count
+
+
+def _claim_path(wanted: Path, directory: bool = False) -> Path:
+    """Atomically creates wanted (empty file or directory), or a _2, _3... variant if that
+    name is taken, so outputs never overwrite - or get cleaned up as - something that
+    was already there. Safe across worker threads."""
+    stem, suffix = (wanted.name, "") if directory else (wanted.stem, wanted.suffix)
+    path = wanted
+    n = 2
+    while True:
+        try:
+            if directory:
+                path.mkdir()
+            else:
+                path.touch(exist_ok=False)
+            return path
+        except FileExistsError:
+            path = wanted.with_name(f"{stem}_{n}{suffix}")
+            n += 1
+
+
+def unzip_files(path: Path) -> tuple[int, int]:
+    """Unzips all .zip/.7z archives recursively, skipping password-protected or
+    genuinely corrupt ones. A non-fatal 7-Zip warning (exit code 1, e.g. trailing
+    junk after the archive data) is not treated as a failure - the archive is still
+    kept extracted, since a Warning generally means the content came out fine.
+    Returns (extracted_count, skipped_count)."""
+    index = build_file_index(path, {".zip", ".7z"})
+    files = [f for ext_files in index.values() for f in ext_files]
+
+    extracted = 0
+    skipped = 0
+    for file in files:
+        out_dir = None  # only ever set to a directory created below, so safe to rmtree
+        print(f"Extracting: {file}", flush=True)
+        try:
+            out_dir = _claim_path(file.parent / file.stem, directory=True)
+            result = subprocess.run(
+                ["7zz", "x", "-aoa", "-mtc", str(file), f"-o{out_dir}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                # Without this, 7zz inherits our stdin. If it hits an encrypted entry it
+                # prints "Enter password" and then blocks on a read() waiting for input
+                # that will never come - hanging this call forever instead of failing.
+                # /dev/null gives it immediate EOF so it errors out instead of blocking.
+                stdin=subprocess.DEVNULL,
+                timeout=600,  # hard ceiling in case something else stalls (e.g. a huge or slow-to-read archive)
+            )
+            # Not text=True: archives made on Windows can store filenames in a legacy
+            # codepage (not UTF-8), which 7zz echoes back verbatim in its file listing.
+            # subprocess's own text-mode decoding would raise UnicodeDecodeError on that
+            # and crash before we even get the result back - decode leniently ourselves.
+            output = result.stdout.decode("utf-8", errors="replace").strip()
+            is_password_prompt = any(
+                phrase in output for phrase in ("Enter password", "Wrong password")
+            )
+
+            # Fatal (returncode >= 2) can still mean "mostly fine, a couple entries
+            # corrupt" - 7zz keeps extracting past a bad entry (Data/Headers Error on
+            # individual files) and only reports the archive-level exit code at the end.
+            # Only treat it as a total loss if nothing actually made it to out_dir.
+            has_output = any(out_dir.iterdir())
+
+            if is_password_prompt or (result.returncode >= 2 and not has_output):
+                reason = "password-protected" if is_password_prompt else f"exit code {result.returncode}"
+                print(f"Skipping unreadable archive ({reason}): {file}\n{output}")
+                shutil.rmtree(out_dir, ignore_errors=True)
+                skipped += 1
+                continue
+
+            if result.returncode >= 2:
+                # Keep what came out AND the archive (a full disk looks like this too). The new
+                # suffix stops later runs re-extracting it; rename it back to retry.
+                kept = _claim_path(file.with_name(f"{file.name}.partial"))
+                file.replace(kept)
+                print(f"Extracted with errors, archive kept as {kept}: {file} -> {out_dir}\n{output}")
+                skipped += 1
+                continue
+            elif result.returncode == 1:
+                # Warning, not a fatal error - the extraction is generally usable, so
+                # keep it and just surface 7zz's warning text for visibility.
+                print(f"Extracted with warning: {file} -> {out_dir}\n{output}")
+            else:
+                print(f"Unzipped: {file} -> {out_dir}")
+
+            file.unlink()
+            extracted += 1
+        except subprocess.TimeoutExpired:
+            # subprocess.run already kills the child process on timeout - nothing left
+            # running, just clean up whatever it had extracted so far.
+            print(f"Timed out extracting (600s): {file}")
+            shutil.rmtree(out_dir, ignore_errors=True)
+            skipped += 1
+        except OSError as e:
+            # Covers e.g. ENAMETOOLONG on mkdir/unlink for archives with very long or
+            # non-standard names, or 7zz being unavailable - one bad archive shouldn't
+            # abort every archive after it.
+            print(f"Error extracting {file}: {e}")
+            if out_dir:
+                shutil.rmtree(out_dir, ignore_errors=True)
+            skipped += 1
+    return extracted, skipped
+
+
+# Grace window before a file is converted or treated as corrupt, in case a
+# concurrently-running downloader is still writing it.
+_STABLE_AGE_SECONDS = 60
+
+
+def _recently_modified(file: Path) -> bool:
+    """True (and says so) if file changed so recently it may still be downloading."""
+    age = time.time() - file.stat().st_mtime
+    if age >= _STABLE_AGE_SECONDS:
+        return False
+    print(f"Skipping, modified {age:.0f}s ago (may still be writing): {file}")
+    return True
+
+
+def _delete_if_placeholder(file: Path, width: int, height: int) -> bool:
+    """Deletes file if its pixel dimensions match, or if pyvips can't recognize its
+    format at all - the latter almost always means truncated/corrupt data (matches the
+    "is not a known file format" errors seen from zip entries with CRC/header errors),
+    not a merely awkward-but-valid image. Files that fail for any other reason (locked,
+    permission issue, OOM, unsupported-but-valid feature, etc.) are left alone, since
+    those aren't proof the file itself is bad. Returns whether it was deleted."""
+    try:
+        img = pyvips.Image.new_from_file(str(file))
+        size = (img.width, img.height)
+        del img  # release the file handle, or Windows refuses the unlink
+        if size == (width, height):
+            file.unlink()
+            print(f"Removed (placeholder): {file}")
+            return True
+    except pyvips.Error as e:
+        if "is not a known file format" not in str(e):
+            print(f"Error reading {file}: {e}")
+            return False
+        try:
+            age = time.time() - file.stat().st_mtime
+        except OSError:
+            return False
+        if age < _STABLE_AGE_SECONDS:
+            # Could just be mid-download rather than actually corrupt - leave it for a
+            # later run once it's had time to settle.
+            print(f"Skipping unrecognized format, modified {age:.0f}s ago (may still be writing): {file}")
+            return False
+        file.unlink()
+        print(f"Removed (corrupt, unrecognized format): {file}")
+        return True
+    except Exception as e:
+        print(f"Error reading {file}: {e}")
+    return False
+
+
+def delete_image_files_of_specific_dimensions(
+    files: list[Path], width: int = 1200, height: int = 630
+) -> int:
+    """Deletes image files matching exact pixel dimensions. Mutates `files` in place,
+    removing deleted entries so later stages don't try to touch them.
+    Returns the count of deleted files."""
+    total = len(files)
+    print(f"Checking {total} images for {width}x{height} placeholders...")
+    count = 0
+    survivors = []
+    with ThreadPoolExecutor(max_workers=WORKERS) as executor:
+        future_to_file = {executor.submit(_delete_if_placeholder, f, width, height): f for f in files}
+        for i, future in enumerate(as_completed(future_to_file), 1):
+            if future.result():
+                count += 1
+            else:
+                survivors.append(future_to_file[future])
+            if i % 200 == 0 or i == total:
+                print(f"  ...{i}/{total} images checked")
+    files[:] = survivors  # in-place so callers' references (e.g. images[ext]) stay valid
+    return count
+
+
+AVIF_QUALITY = 55
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"}
+# .ts is left out on purpose: it is just as often TypeScript source.
+VIDEO_EXTENSIONS = {".gif", ".avi", ".m4v", ".mp4", ".mov", ".mkv", ".wmv", ".flv", ".mpg", ".mpeg", ".3gp"}
+
+
+def _is_animated(file: Path, img: pyvips.Image) -> bool:
+    """True for multi-frame images: AVIF output here is a single frame, so converting one
+    would silently throw the rest away. libvips doesn't report APNG frames, so look for
+    its acTL chunk, which comes before the first IDAT."""
+    if img.get_typeof("n-pages") and img.get("n-pages") > 1:
+        return True
+    if file.suffix.lower() == ".png":
+        with open(file, "rb") as f:
+            f.seek(8)  # PNG signature
+            while len(header := f.read(8)) == 8 and header[4:] != b"IDAT":
+                if header[4:] == b"acTL":
+                    return True
+                f.seek(int.from_bytes(header[:4], "big") + 4, 1)  # chunk data + CRC
+    return False
+
+
+def _load_image(file: Path) -> pyvips.Image:
+    if file.suffix.lower() != ".bmp":
+        # fail_on: by default libvips pads out a cut-off image and carries on.
+        return pyvips.Image.new_from_file(str(file), access="sequential", fail_on="truncated")
+    # The bundled libvips has no BMP loader; let ffmpeg decode it.
+    png = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", str(file), "-f", "image2pipe", "-c:v", "png", "-"],
+        stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, check=True,
+    ).stdout
+    return pyvips.Image.new_from_buffer(png, "")
+
+
+def convert_single_image(file: Path) -> tuple[int, int] | None:
+    """Converts file to AVIF and replaces the original, reporting the size change.
+    Animated/multi-page images are left as they are. On failure (corrupt/unreadable
+    source, OS-level errors like ENAMETOOLONG), any partial output is cleaned up so it
+    isn't left behind as clutter or mistaken for a real conversion; the original file is
+    untouched either way."""
+    new_filename = None
+    try:
+        if _recently_modified(file):
+            return None
+        old_size = file.stat().st_size
+
+        img = _load_image(file)
+        if _is_animated(file, img):
+            print(f"Skipping animated/multi-page image: {file}")
+            return None
+        img = img.autorot()  # auto-rotate based on EXIF orientation before anything else
+        if img.get_typeof("icc-profile-data"):
+            img = img.icc_transform("srgb")  # convert first: the profile is stripped on save
+        if img.interpretation != "srgb":
+            img = img.colourspace("srgb")
+        if img.hasalpha():
+            img = img.flatten(background=[255, 255, 255])  # explicit white bg, not vips' default black
+        new_filename = _claim_path(file.with_suffix(".avif"))
+        img.heifsave(
+            str(new_filename),
+            Q=AVIF_QUALITY,
+            compression="av1",
+            bitdepth=8,
+            subsample_mode="off",  # 4:4:4; the default halves colour resolution, blurring coloured lines
+            keep="none",  # drop EXIF/XMP cruft that inflates file size for no visual benefit
+        )
+        del img  # release the source, or Windows refuses the unlink below
+
+        shutil.copystat(file, new_filename)
+        new_size = new_filename.stat().st_size
+        file.unlink()  # last fallible step: the except below must not run once it's gone
+
+        proportion = new_size / old_size * 100
+        print(f"Converted: {file} -> {new_filename} ({proportion:.1f}% of original size)")
+        return old_size, new_size
+    except Exception as e:
+        print(f"Error converting {file}: {e}")
+        if new_filename:
+            new_filename.unlink(missing_ok=True)
+        return None
+
+
+def convert_images_to_avif(files: list[Path]) -> list[tuple[int, int] | None]:
+    """Converts images to AVIF and deletes the originals. Returns each file's
+    (old_size, new_size) in bytes, or None where it wasn't converted."""
+    total = len(files)
+    print(f"Converting {total} images to avif ({WORKERS} workers)...")
+    results = [None] * total
+    with ThreadPoolExecutor(max_workers=WORKERS) as executor:
+        future_to_index = {executor.submit(convert_single_image, f): i for i, f in enumerate(files)}
+        # as_completed (not map/submission order) so progress reflects real completion
+        # order - if this stalls, whatever's missing from the count is the file that's
+        # stuck, not just the next one in the original list.
+        for done, future in enumerate(as_completed(future_to_index), 1):
+            results[future_to_index[future]] = future.result()
+            if done % 50 == 0 or done == total:
+                print(f"  ...{done}/{total} images processed")
+    return results
+
+
+def _ffprobe(file: Path, *args: str) -> str:
+    return subprocess.run(
+        ["ffprobe", "-v", "error", *args, "-of", "csv=p=0", str(file)],
+        stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, check=True,
+    ).stdout.decode("utf-8", errors="replace").strip()
+
+
+def _duration(file: Path) -> float:
+    """Seconds according to the container, or 0.0 if it doesn't say."""
+    try:
+        return float(_ffprobe(file, "-show_entries", "format=duration"))
+    except ValueError:
+        return 0.0
+
+
+def convert_single_video(file: Path, common_args: list[str]) -> tuple[int, int] | None:
+    """Runs ffmpeg directly on one file - no thread pool, no shared conversion
+    wrapper - so it's obvious exactly what command ran and what it did."""
+    new_file = None
+    try:
+        if _recently_modified(file):
+            return None
+        # WebM can't carry every subtitle format, and the original gets deleted.
+        if _ffprobe(file, "-select_streams", "s", "-show_entries", "stream=index"):
+            print(f"Skipping video with subtitles: {file}")
+            return None
+        old_size = file.stat().st_size
+        new_file = _claim_path(file.with_suffix(".webm"))
+        cmd = [
+            "ffmpeg",
+            "-y",         # overwrite the empty placeholder just claimed, without prompting
+            "-nostdin",   # never read from stdin - a stray overwrite/password-style prompt
+                          # would otherwise block forever waiting for input that never comes
+            "-i", str(file),
+            *common_args,
+            str(new_file),
+        ]
+        print(f"Running: {' '.join(cmd)}")
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        print(result.stdout.decode("utf-8", errors="replace"))
+
+        if result.returncode != 0:
+            print(f"ffmpeg exited {result.returncode} for {file}")
+            new_file.unlink(missing_ok=True)
+            return None
+
+        # ffmpeg exits 0 on a cut-off input, so compare lengths before deleting it.
+        # Not for GIF: it states no length, and WebM drops the hold on its last frame.
+        expected = 0.0 if file.suffix.lower() == ".gif" else _duration(file)
+        actual = _duration(new_file)
+        if actual < expected - max(0.5, expected * 0.01):
+            print(f"Output too short ({actual:.1f}s of {expected:.1f}s), keeping original: {file}")
+            new_file.unlink(missing_ok=True)
+            return None
+
+        shutil.copystat(file, new_file)
+        new_size = new_file.stat().st_size
+        file.unlink()  # last fallible step: the except below must not run once it's gone
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f"Error converting {file}: {e}")
+        if new_file:
+            new_file.unlink(missing_ok=True)
+        return None
+    print(f"Converted: {file} -> {new_file} ({new_size / old_size * 100:.1f}% of original size)")
+    return old_size, new_size
+
+
+def convert_and_delete_to_webm(path: Path) -> list[tuple[int, int] | None]:
+    """Converts every VIDEO_EXTENSIONS file to WebM (SVT-AV1 + Opus) and deletes originals,
+    one file at a time via a direct ffmpeg call.
+    Returns each file's (old_size, new_size) in bytes, or None where conversion failed."""
+    common_args = [
+        # Every real video stream (not cover art) and every audio track; ffmpeg's default is one each.
+        "-map", "0:V", "-map", "0:a?",
+        "-c:v", "libsvtav1",
+        "-crf", "30",
+        "-preset", "4",
+        # lp=0 lets SVT-AV1 use every available logical processor for this encode.
+        # tune=0 (VQ) favors perceptual quality over PSNR, which suits flat colors and
+        # sharp edges (anime line art).
+        "-svtav1-params", "lp=0:tune=0",
+        "-pix_fmt", "yuv420p10le",
+        # Cap to 2560x1440 without upscaling smaller sources; force_divisible_by=2 also
+        # guarantees even dimensions, which yuv420p10le requires (GIFs especially can
+        # have odd source dimensions).
+        "-vf", "scale=w='min(2560,iw)':h='min(1440,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+        "-c:a", "libopus",
+        "-b:a", "128k",
+        "-ac", "2"
+    ]
+    index = build_file_index(path, VIDEO_EXTENSIONS)
+    tasks = [f for ext_files in index.values() for f in ext_files]
+
+    total = len(tasks)
+    print(f"Converting {total} videos to webm...")
+    results = []
+    for i, file in enumerate(tasks, 1):
+        print(f"[{i}/{total}] {file}")
+        results.append(convert_single_video(file, common_args))
+    return results
+
+
+def _natural_key(name: str):
+    """Sort key that compares embedded digit runs numerically (img2 before img10)."""
+    return [int(chunk) if chunk.isdigit() else chunk.lower() for chunk in re.split(r"(\d+)", name)]
+
+
+def _disambiguate(base_name: str, occupied: set[str]) -> str:
+    """Returns base_name, or base_name with an incrementing suffix if it's already taken.
+    occupied holds lowercased names: Windows-backed folders treat A.webp and a.webp as one."""
+    if base_name.lower() not in occupied:
+        return base_name
+    stem, suffix = base_name.rsplit(".", 1)
+    n = 2
+    while f"{stem}_{n}.{suffix}".lower() in occupied:
+        n += 1
+    return f"{stem}_{n}.{suffix}"
+
+
+def _romanize(stem: str) -> str:
+    """Transliterates the Japanese parts of a filename stem to romaji. Touches stems that
+    contain kana, or kanji mixed with ASCII letters/digits (those would otherwise be dropped
+    by sanitising; Chinese names of that shape get Japanese readings). Kanji-only stems are
+    left alone. ASCII runs (IDs, page numbers) are never passed to cutlet. Returns stem
+    unchanged if there's nothing to do."""
+    normalized = unicodedata.normalize("NFKC", stem)  # also recomposes macOS-style dakuten
+    has_kana = re.search("[\u3041-\u3096\u30a1-\u30fa]", normalized)
+    mixed_kanji = re.search("[\u3005\u3400-\u4dbf\u4e00-\u9fff]", normalized) and re.search("[A-Za-z0-9]", normalized)
+    if not (has_kana or mixed_kanji):
+        return stem
+    try:
+        romaji = re.sub(r"[^\x00-\x7f]+", lambda m: f" {_katsu.romaji(m.group())} ", normalized)
+    except Exception as e:
+        print(f"Error transliterating {stem}: {e}")
+        return stem
+    return re.sub(r"[^A-Za-z0-9]+$", "", romaji.strip())
+
+
+def rename_media_files(path: Path, extensions: set[str]) -> int:
+    """Normalises filenames for the given extensions: transliterates Japanese to romaji,
+    sanitises characters and zero-pads numeric suffixes.
+    Files within the same subfolder that normalise to the same name are treated as a series and disambiguated with an incrementing suffix, ordered by their
+    original filenames. Each rename is recorded in RENAME_LOG. Returns the count of
+    renamed files."""
+
+    def sanitise(filename: str, ext: str) -> str:
+        name = f"{_romanize(filename[:-len(ext) - 1])}.{ext}".replace(" ", "_")
+        # Pixiv multi-page downloads end in "_p{n}" (sometimes with a stray trailing
+        # underscore left by earlier processing, e.g. "_p1_"); normalise that and the
+        # plain "_{n}"/"img{n}" forms to a zero-padded two-digit suffix.
+        name = re.sub(
+            rf"(?:_|img)p?(\d{{1,2}})_*\.{ext}$",
+            lambda m: f"_{int(m.group(1)):02d}.{ext}",
+            name,
+        )
+        name = re.sub(r"[^A-Za-z0-9_.]+", "_", name)
+        name = re.sub(r"_+", "_", name)
+        # "1_of_34" -> "01_of_34": pad to the total's width, at least two digits.
+        name = re.sub(
+            rf"(?<![A-Za-z0-9])(\d+)_(of)_(\d+)_*\.{ext}$",
+            lambda m: f"{int(m[1]):0{max(2, len(m[3]))}d}_{m[2]}_{int(m[3]):0{max(2, len(m[3]))}d}.{ext}",
+            name,
+            flags=re.IGNORECASE,
+        )
+        name = name.strip("_")
+        # Nothing but the extension left (e.g. an all-Korean name): keep the original.
+        return filename if name.startswith(".") else name
+
+    index = build_file_index(path, extensions)
+
+    by_folder = defaultdict(list)
+    for ext_files in index.values():
+        for file in ext_files:
+            by_folder[file.parent].append(file)
+
+    count = 0
+    for folder, files in by_folder.items():
+        base_names = {file: sanitise(file.name, file.suffix.lstrip(".")) for file in files}
+
+        # Every name on disk, including files still waiting to be renamed: moving onto
+        # one of those would overwrite it.
+        occupied = {name.lower() for name in os.listdir(folder)}
+
+        groups = defaultdict(list)
+        for file in files:
+            if base_names[file] != file.name:
+                groups[base_names[file]].append(file)
+
+        plan = {}
+        for base_name, group in groups.items():
+            for file in sorted(group, key=lambda f: _natural_key(f.name)):
+                final_name = _disambiguate(base_name, occupied)
+                occupied.add(final_name.lower())
+                plan[file] = final_name
+
+        for file, new_name in plan.items():
+            new_path = file.with_name(new_name)
+            try:
+                # Opened before the move, so an unwritable log means no unrecorded rename.
+                with open(path / RENAME_LOG, "a", encoding="utf-8", newline="") as log:
+                    shutil.move(str(file), str(new_path))
+                    csv.writer(log, delimiter="\t").writerow(
+                        [file.relative_to(path).as_posix(), new_path.relative_to(path).as_posix()]
+                    )
+                if new_name == base_names[file]:
+                    print(f"Renamed: {file} -> {new_path}")
+                else:
+                    print(f"Collision resolved: {file} -> {new_path}")
+                count += 1
+            except OSError as e:
+                print(f"Error renaming {file}: {e}")
+
+    print(f"Renamed {count} files ({', '.join(sorted(index))}) in {path}")
+    return count
+
+
+def delete_empty_folders(path: Path) -> int:
+    """Deletes empty directories, deepest-first so cascading removals are caught.
+    Returns the count of deleted folders."""
+    count = 0
+    for dirpath, _, _ in os.walk(path, topdown=False):
+        item = Path(dirpath)
+        if not any(item.iterdir()):
+            try:
+                item.rmdir()
+                print(f"Deleted empty folder: {item}")
+                count += 1
+            except Exception as e:
+                print(f"Error deleting {item}: {e}")
+    return count
+
+
+def _summarize_sizes(pairs: list[tuple[int, int]]) -> dict:
+    """Aggregates (old_size, new_size) byte pairs into count, average % of
+    original size, and total bytes saved."""
+    count = len(pairs)
+    avg_proportion = (sum(new / old * 100 for old, new in pairs) / count) if count else 0.0
+    saved_bytes = sum(old - new for old, new in pairs)
+    return {"count": count, "avg_proportion": avg_proportion, "saved_bytes": saved_bytes}
+
+
+def _human_bytes(n: int) -> str:
+    """Formats a byte count as a human-readable size, e.g. 1.4 GB."""
+    size = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024:
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
+
+def send_discord_report(stats: dict, webhook_url: str):
+    """POSTs a summary embed of the run's conversion metrics to a Discord webhook.
+    Logs and swallows any failure - a failed notification shouldn't fail a run whose
+    actual work (file conversion) already completed."""
+    ok = stats["images_failed"] == 0 and stats["videos_failed"] == 0
+    embed = {
+        "title": "gdlc conversion report",
+        "color": 0x57F287 if ok else 0xED4245,
+        "fields": [
+            {
+                "name": "Images",
+                "value": (
+                    f"{stats['images_converted']} converted, {stats['images_failed']} failed\n"
+                    f"avg {stats['images_avg_pct']:.1f}% of original size\n"
+                    f"saved {_human_bytes(stats['images_saved_bytes'])}"
+                ),
+                "inline": True,
+            },
+            {
+                "name": "Videos",
+                "value": (
+                    f"{stats['videos_converted']} converted, {stats['videos_failed']} failed\n"
+                    f"avg {stats['videos_avg_pct']:.1f}% of original size\n"
+                    f"saved {_human_bytes(stats['videos_saved_bytes'])}"
+                ),
+                "inline": True,
+            },
+            {
+                "name": "Archives",
+                "value": f"{stats['archives_extracted']} extracted, {stats['archives_skipped']} skipped",
+                "inline": True,
+            },
+            {
+                "name": "Housekeeping",
+                "value": (
+                    f"{stats['filenames_sanitized']} filenames sanitized\n"
+                    f"{stats['files_renamed']} files renamed\n"
+                    f"{stats['empty_folders_deleted']} empty folders removed"
+                ),
+                "inline": True,
+            },
+            {
+                "name": "Total space saved",
+                "value": _human_bytes(stats["images_saved_bytes"] + stats["videos_saved_bytes"]),
+                "inline": True,
+            },
+            {
+                "name": "Duration",
+                "value": f"{stats['duration_seconds']:.0f}s",
+                "inline": True,
+            },
+        ],
+    }
+
+    body = json.dumps({"embeds": [embed]}).encode("utf-8")
+    request = urllib.request.Request(
+        webhook_url,
+        data=body,
+        # Discord sits behind Cloudflare, which 403s the default "Python-urllib/x.y"
+        # User-Agent as bot traffic - a real UA string is required to get through.
+        headers={"Content-Type": "application/json", "User-Agent": "gdlc-conversion-report/1.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            response.read()
+    except (urllib.error.URLError, urllib.error.HTTPError) as e:
+        print(f"Error sending Discord report: {e}")
+
+
+if __name__ == "__main__":
+    start_time = time.time()
+
+    def stage(name: str):
+        print(f"\n=== [{time.time() - start_time:7.1f}s] {name} ===", flush=True)
+
+    stage("Unzipping archives")
+    archives_extracted, archives_skipped = unzip_files(curdir)
+
+    stage("Sanitizing filenames")
+    filenames_sanitized = sanitize_filenames(curdir)
+
+    stage("Indexing image files")
+    images = build_file_index(curdir, IMAGE_EXTENSIONS)
+
+    stage("Deleting placeholder-dimension images")
+    # Dimension-based dedup only ever applied to .jpg/.png/.webp (not .jpeg) - preserved as-is.
+    for ext in (".jpg", ".png", ".webp"):
+        delete_image_files_of_specific_dimensions(images[ext])
+
+    stage("Converting images to avif")
+    image_results = convert_images_to_avif([f for files in images.values() for f in files])
+    image_pairs = [r for r in image_results if r is not None]
+    image_summary = _summarize_sizes(image_pairs)
+
+    stage("Converting videos to webm")
+    video_results = convert_and_delete_to_webm(curdir)
+    video_pairs = [r for r in video_results if r is not None]
+
+    stage("Renaming media files")
+    files_renamed = rename_media_files(curdir, {".avif", ".webp", ".webm"})
+
+    stage("Deleting empty folders")
+    empty_folders_deleted = delete_empty_folders(curdir)
+
+    stage("Summarizing")
+    video_summary = _summarize_sizes(video_pairs)
+    if video_summary["count"]:
+        print(f"Average compressed_videosize_proportion: {video_summary['avg_proportion']:.1f}% of original size over {video_summary['count']} files")
+    else:
+        print("Average compressed_videosize_proportion: no files converted")
+
+    if DISCORD_WEBHOOK_URL:
+        stats = {
+            "archives_extracted": archives_extracted,
+            "archives_skipped": archives_skipped,
+            "filenames_sanitized": filenames_sanitized,
+            "files_renamed": files_renamed,
+            "empty_folders_deleted": empty_folders_deleted,
+            "duration_seconds": time.time() - start_time,
+        }
+        for kind, results, summary in (
+            ("images", image_results, image_summary),
+            ("videos", video_results, video_summary),
+        ):
+            stats[f"{kind}_converted"] = summary["count"]
+            stats[f"{kind}_failed"] = len(results) - summary["count"]
+            stats[f"{kind}_avg_pct"] = summary["avg_proportion"]
+            stats[f"{kind}_saved_bytes"] = summary["saved_bytes"]
+        stage("Sending Discord report")
+        send_discord_report(stats, DISCORD_WEBHOOK_URL)
+    else:
+        print("DISCORD_WEBHOOK_URL not set, skipping Discord report")
+
+    stage("Done")
