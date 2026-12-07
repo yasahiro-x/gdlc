@@ -32,12 +32,13 @@ jobs:
           mkdir smoke
           docker run --rm -v "$PWD/smoke:/data" gdlc bash -euc '
             cd /data
-            gen() { ffmpeg -v error -f lavfi -i testsrc=size=64x48:duration=1 "$@"; }
+            gen() { ffmpeg -v error -f lavfi -i testsrc=size=128x96:duration=1 "$@"; }  # SVT-AV1 needs 64px+
             gen -frames:v 1 a.jpg
             gen -frames:v 1 b.bmp
             gen c.mp4
             gen -frames:v 1 "夜の.png"
             gen -frames:v 1 e.png
+            touch -d "1 hour ago" e.png   # the zip keeps this time
             7zz a d.zip e.png > /dev/null
             rm e.png
             touch -d "1 hour ago" ./*   # newer files are skipped as "still downloading"
