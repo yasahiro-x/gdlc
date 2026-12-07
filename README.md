@@ -6,7 +6,17 @@ A one-shot batch job that shrinks a media collection **in place**. It extracts a
 
 ## Quick start
 
-Build the image:
+Pull the image that GitHub Actions publishes (64-bit x86 only):
+
+```powershell
+docker pull ghcr.io/yasahiro-x/gdlc:latest
+```
+
+Then use `ghcr.io/yasahiro-x/gdlc` in place of `gdlc` in the commands below. If the package is private, run `docker login ghcr.io` first, with a GitHub token that has `read:packages`.
+
+The workflow ([docker.yml](.github/workflows/docker.yml)) tests, builds and publishes on each push to `main` that changes the code or build files, and can be started by hand from the Actions tab.
+
+Or build it yourself:
 
 ```powershell
 docker build -t gdlc .

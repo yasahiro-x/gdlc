@@ -1,0 +1,60 @@
+name: Docker image
+
+on:
+  push:
+    branches: [main]
+    paths: [Dockerfile, requirements.txt, script.py, test_script.py, .github/workflows/docker.yml]
+  pull_request:
+  workflow_dispatch:  # manual run, e.g. to pick up newer dependencies
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Unit tests
+        run: python3 -m unittest
+
+      - name: Build
+        run: docker build -t gdlc .
+
+      # Runs the real pipeline on generated files, so a broken image is never published.
+      - name: Smoke test
+        run: |
+          mkdir smoke
+          docker run --rm -v "$PWD/smoke:/data" gdlc bash -euc '
+            cd /data
+            gen() { ffmpeg -v error -f lavfi -i testsrc=size=64x48:duration=1 "$@"; }
+            gen -frames:v 1 a.jpg
+            gen -frames:v 1 b.bmp
+            gen c.mp4
+            gen -frames:v 1 "夜の.png"
+            gen -frames:v 1 e.png
+            7zz a d.zip e.png > /dev/null
+            rm e.png
+            touch -d "1 hour ago" ./*   # newer files are skipped as "still downloading"
+          '
+          docker run --rm -v "$PWD/smoke:/data" gdlc
+          find smoke -type f | sort
+          for f in a.avif b.avif c.webm Yoru_no.avif d/e.avif; do
+            test -s "smoke/$f" || { echo "missing: $f"; exit 1; }
+          done
+
+      - name: Push to GitHub Container Registry
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in latest "$GITHUB_SHA"; do
+            docker tag gdlc "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done

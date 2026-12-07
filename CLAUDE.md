@@ -16,7 +16,7 @@ Update these when behaviour changes.
 - Build: `docker build -t gdlc .`
 - Run: `docker run --rm -v "<folder>:/data" gdlc`
 - Test: `python -m unittest` (`pyvips`, `cutlet`, `7zz` and `ffmpeg` are faked)
-- No linter or CI.
+- CI: `.github/workflows/docker.yml` runs the tests, builds the image, smoke tests it with the real tools and publishes to `ghcr.io/yasahiro-x/gdlc`. No linter.
 
 ## Rules
 
