@@ -5,6 +5,7 @@ import io
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -14,6 +15,7 @@ from unittest import mock
 
 class FakeImage:
     interpretation = "srgb"
+    width = height = 100
 
     def __init__(self, source: Path):
         self.source = source
@@ -81,6 +83,50 @@ class FileHandlingTests(unittest.TestCase):
         self.assertEqual(files.pop("a.avif"), "a.avif")
         self.assertEqual(sorted(files), ["a_2.avif", "a_3.avif"])
         self.assertEqual(sorted(files.values()), ["a.png", "a.webp"])
+
+    def test_memory_budget_limits_concurrent_reservations(self):
+        running, peak = [], []
+
+        def encode(cost):
+            with script._reserve(cost):
+                running.append(cost)
+                peak.append(sum(running))
+                time.sleep(0.02)
+                running.remove(cost)
+
+        with mock.patch.object(script, "_memory_budget", 10):
+            threads = [threading.Thread(target=encode, args=(c,), daemon=True) for c in (4, 4, 4, 4, 25)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(5)
+        self.assertEqual(len(peak), 5)  # the oversized one ran too
+        self.assertTrue(all(p <= 10 or p == 25 for p in peak), peak)
+        self.assertEqual(script._memory_in_use, 0)
+
+    def test_available_memory_counts_the_zfs_cache(self):
+        files = {
+            "/proc/meminfo": """MemTotal:  900 kB
+MemAvailable:  100 kB
+""",
+            "/proc/spl/kstat/zfs/arcstats": """13 1 0x01
+name type data
+c_min 4 1000
+size 4 5000
+""",
+        }
+
+        def fake_open(path):
+            if path not in files:
+                raise FileNotFoundError(path)
+            return io.StringIO(files[path])
+
+        with mock.patch("builtins.open", fake_open):
+            self.assertEqual(script._available_memory(), 100 * 1024 + 4000)
+            del files["/proc/spl/kstat/zfs/arcstats"]
+            self.assertEqual(script._available_memory(), 100 * 1024)
+            files.clear()
+            self.assertEqual(script._available_memory(), float("inf"))
 
     def test_failed_image_keeps_existing_avif(self):
         self.make("a.avif")

@@ -49,7 +49,7 @@ There are no command-line arguments.
 | Target folder | `curdir` in `script.py` | `/data` |
 | Discord report | `DISCORD_WEBHOOK_URL` env var | unset (report skipped) |
 | AVIF quality | `AVIF_QUALITY` constant | 55 |
-| Image worker threads | `WORKERS` constant | Logical processors minus 2, at least 1 |
+| Image worker threads | `WORKERS` constant | Logical processors minus 2, at least 1; fewer images encode at once if memory is short |
 | libvips threads per operation | `VIPS_CONCURRENCY` env var | `1` |
 
 ## What it does to your files

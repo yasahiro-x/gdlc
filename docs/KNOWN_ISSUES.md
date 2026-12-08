@@ -22,6 +22,10 @@ State as of 2026-12-07. Several items are intended behaviour.
 - A failed rename in `sanitize_filenames` is not caught and stops the run.
 - ffmpeg has no timeout.
 - In the Docker image, videos or GIFs smaller than 64 pixels on a side fail to convert (the original is kept).
+- The image memory budget is an estimate, read once at the start. If other programs grow during a long run, or an image needs more than estimated, the kernel can still kill the run (exit code 137, nothing in the log; check `docker inspect` for `OOMKilled`).
+- The budget ignores a container memory limit (`mem_limit`, `--memory`); it reads the host's available memory.
+- The budget counts on the ZFS cache shrinking as fast as encodes ask for memory.
+- Videos are not covered by the memory budget.
 - A run killed mid-conversion can leave an empty or partial output next to the original; the next run then writes to a `_2` name.
 - `send_discord_report` catches only `URLError`/`HTTPError`; a malformed webhook URL raises.
 - The placeholder check skips `.jpeg`.

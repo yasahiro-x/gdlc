@@ -63,6 +63,10 @@ Checks `.jpg`, `.png` and `.webp` only. An image is deleted if it is exactly 120
 4. `heifsave`: AV1, quality `AVIF_QUALITY`, 8-bit, 4:4:4 (`subsample_mode="off"`), metadata stripped.
 5. Release the image (Windows cannot delete an open file), copy timestamps, delete the original.
 
+### Memory budget
+
+Encoding memory grows with pixel count, so a fixed worker count either wastes cores or runs out of memory. At the start of the stage the budget is set to 75% of `MemAvailable` plus the part of the ZFS cache that can be released (`size` minus `c_min` in `arcstats`). `_reserve` makes each worker wait until its image's estimated cost (200 MiB plus 42 bytes per pixel, which covers measured peaks from 1.4 to 60 megapixels, mostly WebP) fits. An image larger than the whole budget runs alone. Where `/proc/meminfo` does not exist (Windows), there is no limit.
+
 ## Video conversion
 
 Recently modified files and files with subtitle streams (checked with `ffprobe`) are skipped. All non-cover-art video and all audio streams are mapped. Output shorter than the source's stated duration (by more than 0.5 s or 1%) is discarded, because `ffmpeg` exits 0 on cut-off input. GIFs are exempt: they state no length, and a long final frame would be rejected wrongly.

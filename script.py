@@ -34,7 +34,8 @@ DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 # cache so it doesn't accumulate handles/memory over a long run.
 pyvips.cache_set_max(0)
 
-# All logical processors but two, so the machine stays usable.
+# All logical processors but two, so the machine stays usable. Memory can allow fewer
+# image encodes at once than this, see _reserve.
 WORKERS = max(1, (os.cpu_count() or 4) - 2)
 
 PROGRESS_INTERVAL_SECONDS = 30
@@ -292,6 +293,53 @@ def _load_image(file: Path) -> pyvips.Image:
     return pyvips.Image.new_from_buffer(png, "")
 
 
+# Peak memory of one AVIF encode, estimated from measurements on real images.
+_ENCODE_BASE_BYTES = 200 * 2**20
+_ENCODE_BYTES_PER_PIXEL = 42
+_MEMORY_SHARE = 0.75  # of what is available at the start; the rest is headroom for everything else
+
+_memory = threading.Condition()
+_memory_budget = float("inf")
+_memory_in_use = 0
+
+
+def _read_stats(path: str) -> dict[str, int]:
+    """The "name ... number" lines of a /proc file, or nothing if it can't be read."""
+    try:
+        with open(path) as f:
+            return {p[0]: int(p[-1] if p[-1].isdigit() else p[-2]) for line in f
+                    if len(p := line.split()) > 1 and (p[-1].isdigit() or p[-2].isdigit())}
+    except OSError:
+        return {}
+
+
+def _available_memory() -> float:
+    """Bytes of RAM this run could use, or infinity where /proc doesn't say."""
+    # shortcut: ignores a container memory limit, read the cgroup files if one is ever set
+    available = _read_stats("/proc/meminfo").get("MemAvailable:")
+    if available is None:
+        return float("inf")
+    # The ZFS cache (TrueNAS) is given back under pressure, but MemAvailable leaves it out.
+    arc = _read_stats("/proc/spl/kstat/zfs/arcstats")
+    return available * 1024 + max(0, arc.get("size", 0) - arc.get("c_min", 0))
+
+
+@contextmanager
+def _reserve(cost: int):
+    """Blocks until cost bytes fit in the memory budget. An image too big for the whole
+    budget still runs, alone."""
+    global _memory_in_use
+    with _memory:
+        _memory.wait_for(lambda: _memory_in_use == 0 or _memory_in_use + cost <= _memory_budget)
+        _memory_in_use += cost
+    try:
+        yield
+    finally:
+        with _memory:
+            _memory_in_use -= cost
+            _memory.notify_all()
+
+
 def convert_single_image(file: Path) -> tuple[int, int] | None:
     """Converts file to AVIF and replaces the original, reporting the size change.
     Animated/multi-page images are left as they are. On failure (corrupt/unreadable
@@ -308,23 +356,25 @@ def convert_single_image(file: Path) -> tuple[int, int] | None:
         if _is_animated(file, img):
             print(f"Skipping animated/multi-page image: {file}")
             return None
-        img = img.autorot()  # auto-rotate based on EXIF orientation before anything else
-        if img.get_typeof("icc-profile-data"):
-            img = img.icc_transform("srgb")  # convert first: the profile is stripped on save
-        if img.interpretation != "srgb":
-            img = img.colourspace("srgb")
-        if img.hasalpha():
-            img = img.flatten(background=[255, 255, 255])  # explicit white bg, not vips' default black
-        new_filename = _claim_path(file.with_suffix(".avif"))
-        img.heifsave(
-            str(new_filename),
-            Q=AVIF_QUALITY,
-            compression="av1",
-            bitdepth=8,
-            subsample_mode="off",  # 4:4:4; the default halves colour resolution, blurring coloured lines
-            keep="none",  # drop EXIF/XMP cruft that inflates file size for no visual benefit
-        )
-        del img  # release the source, or Windows refuses the unlink below
+        # Only the header has been read so far; the pixels are decoded inside heifsave.
+        with _reserve(_ENCODE_BASE_BYTES + img.width * img.height * _ENCODE_BYTES_PER_PIXEL):
+            img = img.autorot()  # auto-rotate based on EXIF orientation before anything else
+            if img.get_typeof("icc-profile-data"):
+                img = img.icc_transform("srgb")  # convert first: the profile is stripped on save
+            if img.interpretation != "srgb":
+                img = img.colourspace("srgb")
+            if img.hasalpha():
+                img = img.flatten(background=[255, 255, 255])  # explicit white bg, not vips' default black
+            new_filename = _claim_path(file.with_suffix(".avif"))
+            img.heifsave(
+                str(new_filename),
+                Q=AVIF_QUALITY,
+                compression="av1",
+                bitdepth=8,
+                subsample_mode="off",  # 4:4:4; the default halves colour resolution, blurring coloured lines
+                keep="none",  # drop EXIF/XMP cruft that inflates file size for no visual benefit
+            )
+            del img  # release the source, or Windows refuses the unlink below
 
         shutil.copystat(file, new_filename)
         new_size = new_filename.stat().st_size
@@ -383,8 +433,11 @@ def _progress(label: str, total: int):
 def convert_images_to_avif(files: list[Path]) -> list[tuple[int, int] | None]:
     """Converts images to AVIF and deletes the originals. Returns each file's
     (old_size, new_size) in bytes, or None where it wasn't converted."""
+    global _memory_budget
     total = len(files)
-    print(f"Converting {total} images to avif ({WORKERS} workers)...")
+    _memory_budget = _available_memory() * _MEMORY_SHARE
+    limit = "no memory limit" if _memory_budget == float("inf") else f"{_human_bytes(_memory_budget)} memory budget"
+    print(f"Converting {total} images to avif (up to {WORKERS} workers, {limit})...")
     results = [None] * total
     with _progress("Images", total) as tick, ThreadPoolExecutor(max_workers=WORKERS) as executor:
         future_to_index = {executor.submit(convert_single_image, f): i for i, f in enumerate(files)}
