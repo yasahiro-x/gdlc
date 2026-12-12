@@ -69,7 +69,7 @@ class FileHandlingTests(unittest.TestCase):
 
     def make(self, name: str, data: str | None = None) -> Path:
         path = self.dir / name
-        path.parent.mkdir(exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(name if data is None else data, encoding="utf-8")
         return path
 
@@ -311,6 +311,64 @@ size 4 5000
             sorted(log),
             sorted(["sub/夜の_p1.webp\tsub/Yoru_no_01.webp", "sub/あ.webp\tsub/A_2.webp"]),
         )
+
+    def test_each_top_level_folder_is_finished_before_the_next(self):
+        for name in ("B/b 1.png", "A/Set1/a 1.png", "A/Set2/a 2.png", "loose 1.png"):
+            self.make(name)
+        (self.dir / "A/empty/deeper").mkdir(parents=True)
+        (self.dir / "C").mkdir()
+        (self.dir / "D\udcff").mkdir()
+        self.make("D\udcff/d 1.png", "d")
+        calls = []
+        real_images, real_rename = script.convert_images_to_avif, script.rename_media_files
+
+        def images(files):
+            calls.append(("convert", sorted(f.relative_to(self.dir).as_posix() for f in files)))
+            return real_images(files)
+
+        def rename(path, *args):
+            calls.append(("rename", path.relative_to(self.dir).as_posix()))
+            return real_rename(path, *args)
+
+        with mock.patch.object(script, "convert_images_to_avif", images), \
+                mock.patch.object(script, "rename_media_files", rename):
+            totals = script.process_folders(self.dir)
+
+        self.assertEqual(calls, [
+            ("convert", ["A/Set1/a 1.png", "A/Set2/a 2.png"]), ("rename", "A"),
+            ("convert", ["B/b 1.png"]), ("rename", "B"),
+            ("convert", []), ("rename", "C"),
+            ("convert", ["D_/d 1.png"]), ("rename", "D_"),
+            ("convert", ["loose 1.png"]), ("rename", "."),
+        ])
+        files = self.files()
+        log = files.pop(script.RENAME_LOG).splitlines()  # one log, in the root
+        self.assertEqual(
+            sorted(files), ["A/Set1/a_01.avif", "A/Set2/a_02.avif", "B/b_01.avif", "D_/d_01.avif", "loose_01.avif"]
+        )
+        self.assertIn("A/Set1/a 1.avif\tA/Set1/a_01.avif", log)
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir() if p.is_dir()), ["A", "B", "D_"])
+        self.assertEqual(len(totals["image_results"]), 5)
+        self.assertEqual(
+            {k: v for k, v in totals.items() if isinstance(v, int)},
+            {"filenames_sanitized": 1, "files_renamed": 5, "empty_folders_deleted": 3, "folders_failed": 0},
+        )
+
+    def test_error_in_one_folder_does_not_stop_the_others(self):
+        self.make("A/a.png")
+        self.make("B/b.png")
+        real = script.convert_and_delete_to_webm
+
+        def videos(path, *args):
+            if path.name == "A":
+                raise OSError("disk trouble")
+            return real(path, *args)
+
+        with mock.patch.object(script, "convert_and_delete_to_webm", videos):
+            totals = script.process_folders(self.dir)
+        self.assertEqual(sorted(self.files()), ["A/a.avif", "B/b.avif"])
+        self.assertEqual(totals["folders_failed"], 1)
+        self.assertEqual(len(totals["image_results"]), 2)  # work done before the error still counts
 
 
 if __name__ == "__main__":

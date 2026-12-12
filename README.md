@@ -73,9 +73,13 @@ There are no command-line arguments.
 - Image conversion applies EXIF rotation, converts to sRGB, flattens transparency onto white and strips metadata.
 - Nothing is overwritten, including names differing only in letter case: if a name is taken, the new file or folder gets `_2`, `_3` and so on.
 
+## Order of work
+
+Archives are extracted first, across the whole target folder. Then each top-level folder, with everything nested in it, is taken through all remaining steps before the next one starts. Files directly in the target folder come last. If a run is interrupted, the folders already done are completely finished.
+
 ## Progress
 
-While images and videos convert, a line like this is added to the log every 30 seconds, and once when the stage ends:
+While images and videos convert, a line like this is added to the log every 30 seconds, and once when the stage ends. It covers the current top-level folder; a `Folder 3/40` heading shows how far the whole run is:
 
 ```
 Images [############--------]  60%  1008/1680 | 0:09:12 elapsed, 0:06:08 left | 2 not converted

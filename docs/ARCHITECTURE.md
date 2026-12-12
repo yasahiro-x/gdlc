@@ -1,6 +1,6 @@
 # Architecture
 
-Everything lives in `script.py`. The `__main__` block runs the stages in order against `curdir` (`/data`).
+Everything lives in `script.py`. The `__main__` block extracts archives across `curdir` (`/data`), then `process_folders` runs stages 2 to 8 on one folder at a time.
 
 ## Files
 
@@ -24,6 +24,14 @@ Everything lives in `script.py`. The `__main__` block runs the stages in order a
 | 7 | Rename `.avif`/`.webp`/`.webm` | `rename_media_files` | sequential |
 | 8 | Remove empty folders | `delete_empty_folders` | sequential, deepest first |
 | 9 | Summary and Discord report | `send_discord_report` | |
+
+Stages 1 and 9 run once. Stages 2 to 8 (`process_folder`) run in full for each top-level folder, including everything nested in it, before the next one starts:
+
+- Top-level names are sanitised once before the loop, because stage 2 does not rename the folder it is given.
+- Folders go in natural sort order. Symlinked folders are skipped.
+- Files directly in `curdir` are the last group. It is not recursive, so files that were skipped in a subfolder are not tried twice, and it has no stage 2 (already done) or 8.
+- An unexpected error ends only that folder's stages. It is logged and counted as `folders_failed`, which turns the report red. Totals are added stage by stage, so finished stages still count.
+- Image workers idle while a folder's last images and its videos finish. That is the price of finishing folders one by one.
 
 The order matters:
 
@@ -67,7 +75,7 @@ Steps 3 and 4 run in a process of their own for each image (`script.py --encode 
 
 ### Memory budget
 
-Encoding memory grows with pixel count, so a fixed worker count either wastes cores or runs out of memory. At the start of the stage the budget is set to 75% of `MemAvailable` plus the part of the ZFS cache that can be released (`size` minus `c_min` in `arcstats`). `_reserve` makes each worker wait until its image's estimated cost (200 MiB plus 42 bytes per pixel, which covers measured peaks from 1.4 to 60 megapixels, mostly WebP) fits. An image larger than the whole budget runs alone. Where `/proc/meminfo` does not exist (Windows), there is no limit.
+Encoding memory grows with pixel count, so a fixed worker count either wastes cores or runs out of memory. At the start of the stage (so once per folder) the budget is set to 75% of `MemAvailable` plus the part of the ZFS cache that can be released (`size` minus `c_min` in `arcstats`). `_reserve` makes each worker wait until its image's estimated cost (200 MiB plus 42 bytes per pixel, which covers measured peaks from 1.4 to 60 megapixels, mostly WebP) fits. An image larger than the whole budget runs alone. Where `/proc/meminfo` does not exist (Windows), there is no limit.
 
 ## Video conversion
 
@@ -86,11 +94,11 @@ For each filename:
 5. A trailing `1_of_34` becomes `01_of_34`, padded to the total's width (at least two digits).
 6. Outer underscores are trimmed. If only the extension would be left, the original name is kept.
 
-Within a folder, collisions with any existing name (compared ignoring case) get `_2`, `_3` and so on, in natural sort order of the original names. Each rename is appended to `gdlc_renames.tsv`. The log is opened before the move, so a file is not renamed if the log cannot be written.
+Within a folder, collisions with any existing name (compared ignoring case) get `_2`, `_3` and so on, in natural sort order of the original names. Each rename is appended to the single `gdlc_renames.tsv` in `curdir`, with paths relative to it. The log is opened before the move, so a file is not renamed if the log cannot be written.
 
 ## Discord report
 
-One embed with image, video, archive and housekeeping counts, space saved and duration. Green if nothing failed to convert, red otherwise. A custom `User-Agent` is required because Cloudflare rejects Python's default.
+One embed with image, video, archive and housekeeping counts, space saved and duration. Green if nothing failed to convert and no folder was stopped by an error, red otherwise. A custom `User-Agent` is required because Cloudflare rejects Python's default.
 
 ## Deliberate choices (keep these)
 

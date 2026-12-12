@@ -19,10 +19,11 @@ State as of 2026-12-07. Several items are intended behaviour.
 - Skipped files (animated, recently modified, with subtitles) count as failed in the report, which turns red.
 - Deleted placeholder and corrupt images are not counted in the report.
 - An archive whose own name is not valid UTF-8 is printed before names are sanitised, which would likely stop the run with `UnicodeEncodeError`.
-- A failed rename in `sanitize_filenames` is not caught and stops the run.
+- A failed rename in `sanitize_filenames` is not caught: it ends that top-level folder's processing, or the whole run if the name is directly in the target folder.
+- The exit code is 0 even if a folder was stopped by an error; check the log or the report.
 - ffmpeg has no timeout.
 - In the Docker image, videos or GIFs smaller than 64 pixels on a side fail to convert (the original is kept).
-- The image memory budget is an estimate, read once at the start. If other programs grow during a long run, or an image needs more than estimated, the kernel can still kill an encoder (logged as `encoder exited -9`) or the whole run (exit code 137, nothing in the log; check `docker inspect` for `OOMKilled`).
+- The image memory budget is an estimate, read once per top-level folder. If other programs grow while a large folder converts, or an image needs more than estimated, the kernel can still kill an encoder (logged as `encoder exited -9`) or the whole run (exit code 137, nothing in the log; check `docker inspect` for `OOMKilled`).
 - The budget ignores a container memory limit (`mem_limit`, `--memory`); it reads the host's available memory.
 - The budget counts on the ZFS cache shrinking as fast as encodes ask for memory.
 - Videos are not covered by the memory budget.

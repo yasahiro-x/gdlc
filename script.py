@@ -17,6 +17,7 @@ import unicodedata
 import threading
 from contextlib import contextmanager
 from functools import cache
+from itertools import islice
 from datetime import timedelta
 from pathlib import Path
 from collections import defaultdict
@@ -55,10 +56,10 @@ def _katsu():
 RENAME_LOG = "gdlc_renames.tsv"
 
 
-def build_file_index(path: Path, extensions: set[str]) -> dict[str, list[Path]]:
-    """Single recursive walk of path, bucketing files by lowercase suffix."""
+def build_file_index(path: Path, extensions: set[str], recursive: bool = True) -> dict[str, list[Path]]:
+    """Single walk of path (its subfolders too if recursive), bucketing files by lowercase suffix."""
     index: dict[str, list[Path]] = defaultdict(list)
-    for dirpath, _, filenames in os.walk(path):
+    for dirpath, _, filenames in islice(os.walk(path), None if recursive else 1):
         for name in filenames:
             ext = os.path.splitext(name)[1].lower()
             if ext in extensions:
@@ -66,13 +67,15 @@ def build_file_index(path: Path, extensions: set[str]) -> dict[str, list[Path]]:
     return index
 
 
-def sanitize_filenames(path: Path) -> int:
+def sanitize_filenames(path: Path, recursive: bool = True) -> int:
     """Renames files/dirs whose names contain bytes that aren't valid UTF-8 (surrogate-escaped
     by the OS on decode - common mojibake from archives extracted with the wrong codepage).
     Left alone, these crash pyvips/ffmpeg/print as soon as the name is re-encoded to UTF-8.
+    path's own name is left alone; if not recursive, so is everything inside its subfolders.
     Returns the count of renamed entries."""
     count = 0
-    for dirpath, dirnames, filenames in os.walk(path, topdown=False):
+    # Bottom-up, so renaming a folder doesn't invalidate paths still to be visited.
+    for dirpath, dirnames, filenames in os.walk(path, topdown=False) if recursive else islice(os.walk(path), 1):
         for name in dirnames + filenames:
             try:
                 name.encode("utf-8")
@@ -543,7 +546,7 @@ def convert_single_video(file: Path, common_args: list[str]) -> tuple[int, int] 
     return old_size, new_size
 
 
-def convert_and_delete_to_webm(path: Path) -> list[tuple[int, int] | None]:
+def convert_and_delete_to_webm(path: Path, recursive: bool = True) -> list[tuple[int, int] | None]:
     """Converts every VIDEO_EXTENSIONS file to WebM (SVT-AV1 + Opus) and deletes originals,
     one file at a time via a direct ffmpeg call.
     Returns each file's (old_size, new_size) in bytes, or None where conversion failed."""
@@ -566,7 +569,7 @@ def convert_and_delete_to_webm(path: Path) -> list[tuple[int, int] | None]:
         "-b:a", "128k",
         "-ac", "2"
     ]
-    index = build_file_index(path, VIDEO_EXTENSIONS)
+    index = build_file_index(path, VIDEO_EXTENSIONS, recursive)
     tasks = [f for ext_files in index.values() for f in ext_files]
 
     total = len(tasks)
@@ -582,7 +585,7 @@ def convert_and_delete_to_webm(path: Path) -> list[tuple[int, int] | None]:
 
 def _natural_key(name: str):
     """Sort key that compares embedded digit runs numerically (img2 before img10)."""
-    return [int(chunk) if chunk.isdigit() else chunk.lower() for chunk in re.split(r"(\d+)", name)]
+    return [int(chunk) if chunk.isdecimal() else chunk.lower() for chunk in re.split(r"(\d+)", name)]
 
 
 def _disambiguate(base_name: str, occupied: set[str]) -> str:
@@ -616,12 +619,15 @@ def _romanize(stem: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+$", "", romaji.strip())
 
 
-def rename_media_files(path: Path, extensions: set[str]) -> int:
+def rename_media_files(
+    path: Path, extensions: set[str], log_dir: Path | None = None, recursive: bool = True
+) -> int:
     """Normalises filenames for the given extensions: transliterates Japanese to romaji,
     sanitises characters and zero-pads numeric suffixes.
     Files within the same subfolder that normalise to the same name are treated as a series and disambiguated with an incrementing suffix, ordered by their
-    original filenames. Each rename is recorded in RENAME_LOG. Returns the count of
-    renamed files."""
+    original filenames. Each rename is recorded in RENAME_LOG in log_dir (default: path),
+    relative to that folder. Returns the count of renamed files."""
+    log_dir = log_dir or path
 
     def sanitise(filename: str, ext: str) -> str:
         name = f"{_romanize(filename[:-len(ext) - 1])}.{ext}".replace(" ", "_")
@@ -646,7 +652,7 @@ def rename_media_files(path: Path, extensions: set[str]) -> int:
         # Nothing but the extension left (e.g. an all-Korean name): keep the original.
         return filename if name.startswith(".") else name
 
-    index = build_file_index(path, extensions)
+    index = build_file_index(path, extensions, recursive)
 
     by_folder = defaultdict(list)
     for ext_files in index.values():
@@ -677,10 +683,10 @@ def rename_media_files(path: Path, extensions: set[str]) -> int:
             new_path = file.with_name(new_name)
             try:
                 # Opened before the move, so an unwritable log means no unrecorded rename.
-                with open(path / RENAME_LOG, "a", encoding="utf-8", newline="") as log:
+                with open(log_dir / RENAME_LOG, "a", encoding="utf-8", newline="") as log:
                     shutil.move(str(file), str(new_path))
                     csv.writer(log, delimiter="\t").writerow(
-                        [file.relative_to(path).as_posix(), new_path.relative_to(path).as_posix()]
+                        [file.relative_to(log_dir).as_posix(), new_path.relative_to(log_dir).as_posix()]
                     )
                 if new_name == base_names[file]:
                     print(f"Renamed: {file} -> {new_path}")
@@ -733,7 +739,7 @@ def send_discord_report(stats: dict, webhook_url: str):
     """POSTs a summary embed of the run's conversion metrics to a Discord webhook.
     Logs and swallows any failure - a failed notification shouldn't fail a run whose
     actual work (file conversion) already completed."""
-    ok = stats["images_failed"] == 0 and stats["videos_failed"] == 0
+    ok = stats["images_failed"] == 0 and stats["videos_failed"] == 0 and stats["folders_failed"] == 0
     embed = {
         "title": "gdlc conversion report",
         "color": 0x57F287 if ok else 0xED4245,
@@ -766,7 +772,8 @@ def send_discord_report(stats: dict, webhook_url: str):
                 "value": (
                     f"{stats['filenames_sanitized']} filenames sanitized\n"
                     f"{stats['files_renamed']} files renamed\n"
-                    f"{stats['empty_folders_deleted']} empty folders removed"
+                    f"{stats['empty_folders_deleted']} empty folders removed\n"
+                    f"{stats['folders_failed']} folders stopped by an error"
                 ),
                 "inline": True,
             },
@@ -799,25 +806,26 @@ def send_discord_report(stats: dict, webhook_url: str):
         print(f"Error sending Discord report: {e}")
 
 
-if __name__ == "__main__":
-    if sys.argv[1:2] == ["--encode"]:  # see _encode_in_child
-        _encode(Path(sys.argv[2]), Path(sys.argv[3]))
-        sys.exit()
+_start_time = time.time()
 
-    _katsu()  # a broken romaji install must stop the run here, not after files are converted
-    start_time = time.time()
 
-    def stage(name: str):
-        print(f"\n=== [{time.time() - start_time:7.1f}s] {name} ===", flush=True)
+def stage(name: str):
+    """Prints a timestamped heading."""
+    print(f"\n=== [{time.time() - _start_time:7.1f}s] {name} ===", flush=True)
 
-    stage("Unzipping archives")
-    archives_extracted, archives_skipped = unzip_files(curdir)
 
-    stage("Sanitizing filenames")
-    filenames_sanitized = sanitize_filenames(curdir)
+def process_folder(folder: Path, root: Path, totals: dict):
+    """Runs every stage after extraction on one folder, adding to totals as each finishes.
+    For root itself only the files directly in it are handled: its subfolders get their own
+    call, and process_folders has already sanitised its names."""
+    recursive = folder != root
+
+    if recursive:
+        stage("Sanitizing filenames")
+        totals["filenames_sanitized"] += sanitize_filenames(folder)
 
     stage("Indexing image files")
-    images = build_file_index(curdir, IMAGE_EXTENSIONS)
+    images = build_file_index(folder, IMAGE_EXTENSIONS, recursive)
 
     stage("Deleting placeholder-dimension images")
     # Dimension-based dedup only ever applied to .jpg/.png/.webp (not .jpeg) - preserved as-is.
@@ -825,22 +833,60 @@ if __name__ == "__main__":
         delete_image_files_of_specific_dimensions(images[ext])
 
     stage("Converting images to avif")
-    image_results = convert_images_to_avif([f for files in images.values() for f in files])
-    image_pairs = [r for r in image_results if r is not None]
-    image_summary = _summarize_sizes(image_pairs)
+    totals["image_results"] += convert_images_to_avif([f for files in images.values() for f in files])
 
     stage("Converting videos to webm")
-    video_results = convert_and_delete_to_webm(curdir)
-    video_pairs = [r for r in video_results if r is not None]
+    totals["video_results"] += convert_and_delete_to_webm(folder, recursive)
 
     stage("Renaming media files")
-    files_renamed = rename_media_files(curdir, {".avif", ".webp", ".webm"})
+    totals["files_renamed"] += rename_media_files(folder, {".avif", ".webp", ".webm"}, root, recursive)
 
-    stage("Deleting empty folders")
-    empty_folders_deleted = delete_empty_folders(curdir)
+    if recursive:
+        stage("Deleting empty folders")
+        totals["empty_folders_deleted"] += delete_empty_folders(folder)
+
+
+def process_folders(root: Path) -> dict:
+    """Finishes each top-level folder of root (with everything nested in it) before starting
+    the next, then the files directly in root. An error in one folder doesn't stop the others.
+    Returns the totals over all of them."""
+    totals = {
+        "image_results": [], "video_results": [], "files_renamed": 0,
+        "empty_folders_deleted": 0, "folders_failed": 0,
+    }
+    stage("Sanitizing top-level names")
+    totals["filenames_sanitized"] = sanitize_filenames(root, recursive=False)
+
+    # Symlinks are left out: os.walk doesn't follow them inside a folder, but would here.
+    with os.scandir(root) as entries:
+        names = sorted((e.name for e in entries if e.is_dir(follow_symlinks=False)), key=_natural_key)
+    folders = [root / name for name in names] + [root]
+    for i, folder in enumerate(folders, 1):
+        stage(f"Folder {i}/{len(folders)}: {folder if folder != root else f'files directly in {root}'}")
+        try:
+            process_folder(folder, root, totals)
+        except Exception as e:
+            print(f"Error processing {folder}, moving on: {e}")
+            totals["folders_failed"] += 1
+    return totals
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--encode"]:  # see _encode_in_child
+        _encode(Path(sys.argv[2]), Path(sys.argv[3]))
+        sys.exit()
+
+    _katsu()  # a broken romaji install must stop the run here, not after files are converted
+
+    stage("Unzipping archives")
+    archives_extracted, archives_skipped = unzip_files(curdir)
+
+    totals = process_folders(curdir)
+    image_results, video_results = totals.pop("image_results"), totals.pop("video_results")
 
     stage("Summarizing")
-    video_summary = _summarize_sizes(video_pairs)
+    image_summary = _summarize_sizes([r for r in image_results if r is not None])
+    video_summary = _summarize_sizes([r for r in video_results if r is not None])
     if video_summary["count"]:
         print(f"Average compressed_videosize_proportion: {video_summary['avg_proportion']:.1f}% of original size over {video_summary['count']} files")
     else:
@@ -848,12 +894,10 @@ if __name__ == "__main__":
 
     if DISCORD_WEBHOOK_URL:
         stats = {
+            **totals,
             "archives_extracted": archives_extracted,
             "archives_skipped": archives_skipped,
-            "filenames_sanitized": filenames_sanitized,
-            "files_renamed": files_renamed,
-            "empty_folders_deleted": empty_folders_deleted,
-            "duration_seconds": time.time() - start_time,
+            "duration_seconds": time.time() - _start_time,
         }
         for kind, results, summary in (
             ("images", image_results, image_summary),
