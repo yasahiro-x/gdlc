@@ -53,6 +53,9 @@ class FakeCutlet:
 sys.modules["cutlet"] = types.SimpleNamespace(Cutlet=FakeCutlet)
 import script
 
+real_encode_in_child = script._encode_in_child
+script._encode_in_child = script._encode  # the fake pyvips only exists in this process
+
 
 class FileHandlingTests(unittest.TestCase):
     def setUp(self):
@@ -132,6 +135,14 @@ size 4 5000
         self.make("a.avif")
         self.assertIsNone(script.convert_single_image(self.make("a.png", "bad")))
         self.assertEqual(self.files(), {"a.avif": "a.avif", "a.png": "bad"})
+
+    def test_killed_encoder_keeps_the_original_and_no_output(self):
+        source = self.make("a.png")
+        killed = lambda cmd, **_: subprocess.CompletedProcess(cmd, -9, b"")
+        with mock.patch.object(script, "_encode_in_child", real_encode_in_child), \
+                mock.patch.object(script.subprocess, "run", killed):
+            self.assertIsNone(script.convert_single_image(source))
+        self.assertEqual(self.files(), {"a.png": "a.png"})
 
     def test_animated_png_is_left_alone(self):
         chunk = b"\x00\x00\x00\x00acTL\x00\x00\x00\x00"

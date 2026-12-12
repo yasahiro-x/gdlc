@@ -1,4 +1,5 @@
 import os
+import sys
 
 # Parallelism already comes from our own ThreadPoolExecutors; without this, libvips
 # additionally spins up its own per-operation thread pool (default size = CPU count)
@@ -15,12 +16,12 @@ import csv
 import unicodedata
 import threading
 from contextlib import contextmanager
+from functools import cache
 from datetime import timedelta
 from pathlib import Path
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import pyvips
-import cutlet
 import re
 import shutil
 
@@ -40,8 +41,15 @@ WORKERS = max(1, (os.cpu_count() or 4) - 2)
 
 PROGRESS_INTERVAL_SECONDS = 30
 
-_katsu = cutlet.Cutlet()
-_katsu.use_foreign_spelling = False  # plain romaji, not the English word a loanword came from
+
+@cache
+def _katsu():
+    """The romaji converter, loaded on first use: each encode process imports this file too."""
+    import cutlet
+    katsu = cutlet.Cutlet()
+    katsu.use_foreign_spelling = False  # plain romaji, not the English word a loanword came from
+    return katsu
+
 
 # Old/new names of every rename, appended to this file in the target folder.
 RENAME_LOG = "gdlc_renames.tsv"
@@ -340,6 +348,38 @@ def _reserve(cost: int):
             _memory.notify_all()
 
 
+def _encode(source: Path, target: Path):
+    """Decodes source and writes it to target as AVIF."""
+    img = _load_image(source)
+    img = img.autorot()  # auto-rotate based on EXIF orientation before anything else
+    if img.get_typeof("icc-profile-data"):
+        img = img.icc_transform("srgb")  # convert first: the profile is stripped on save
+    if img.interpretation != "srgb":
+        img = img.colourspace("srgb")
+    if img.hasalpha():
+        img = img.flatten(background=[255, 255, 255])  # explicit white bg, not vips' default black
+    img.heifsave(
+        str(target),
+        Q=AVIF_QUALITY,
+        compression="av1",
+        bitdepth=8,
+        subsample_mode="off",  # 4:4:4; the default halves colour resolution, blurring coloured lines
+        keep="none",  # drop EXIF/XMP cruft that inflates file size for no visual benefit
+    )
+
+
+def _encode_in_child(source: Path, target: Path):
+    """Runs _encode in a process of its own. Memory piles up in a process that encodes image
+    after image, until the system kills it; exiting gives all of it back."""
+    result = subprocess.run(
+        [sys.executable, __file__, "--encode", str(source), str(target)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        output = result.stdout.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"encoder exited {result.returncode}: {output[-500:]}")
+
+
 def convert_single_image(file: Path) -> tuple[int, int] | None:
     """Converts file to AVIF and replaces the original, reporting the size change.
     Animated/multi-page images are left as they are. On failure (corrupt/unreadable
@@ -356,25 +396,11 @@ def convert_single_image(file: Path) -> tuple[int, int] | None:
         if _is_animated(file, img):
             print(f"Skipping animated/multi-page image: {file}")
             return None
-        # Only the header has been read so far; the pixels are decoded inside heifsave.
-        with _reserve(_ENCODE_BASE_BYTES + img.width * img.height * _ENCODE_BYTES_PER_PIXEL):
-            img = img.autorot()  # auto-rotate based on EXIF orientation before anything else
-            if img.get_typeof("icc-profile-data"):
-                img = img.icc_transform("srgb")  # convert first: the profile is stripped on save
-            if img.interpretation != "srgb":
-                img = img.colourspace("srgb")
-            if img.hasalpha():
-                img = img.flatten(background=[255, 255, 255])  # explicit white bg, not vips' default black
+        pixels = img.width * img.height  # from the header; the child process decodes the image
+        del img  # release the file handle, or Windows refuses the unlink below
+        with _reserve(_ENCODE_BASE_BYTES + pixels * _ENCODE_BYTES_PER_PIXEL):
             new_filename = _claim_path(file.with_suffix(".avif"))
-            img.heifsave(
-                str(new_filename),
-                Q=AVIF_QUALITY,
-                compression="av1",
-                bitdepth=8,
-                subsample_mode="off",  # 4:4:4; the default halves colour resolution, blurring coloured lines
-                keep="none",  # drop EXIF/XMP cruft that inflates file size for no visual benefit
-            )
-            del img  # release the source, or Windows refuses the unlink below
+            _encode_in_child(file, new_filename)
 
         shutil.copystat(file, new_filename)
         new_size = new_filename.stat().st_size
@@ -583,7 +609,7 @@ def _romanize(stem: str) -> str:
     if not (has_kana or mixed_kanji):
         return stem
     try:
-        romaji = re.sub(r"[^\x00-\x7f]+", lambda m: f" {_katsu.romaji(m.group())} ", normalized)
+        romaji = re.sub(r"[^\x00-\x7f]+", lambda m: f" {_katsu().romaji(m.group())} ", normalized)
     except Exception as e:
         print(f"Error transliterating {stem}: {e}")
         return stem
@@ -774,6 +800,11 @@ def send_discord_report(stats: dict, webhook_url: str):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--encode"]:  # see _encode_in_child
+        _encode(Path(sys.argv[2]), Path(sys.argv[3]))
+        sys.exit()
+
+    _katsu()  # a broken romaji install must stop the run here, not after files are converted
     start_time = time.time()
 
     def stage(name: str):
