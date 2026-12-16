@@ -554,9 +554,9 @@ def convert_and_delete_to_webm(path: Path, recursive: bool = True) -> list[tuple
         # Every real video stream (not cover art) and every audio track; ffmpeg's default is one each.
         "-map", "0:V", "-map", "0:a?",
         "-c:v", "libsvtav1",
-        "-crf", "30",
+        "-crf", "32",
         "-preset", "4",
-        # lp=0 lets SVT-AV1 use every available logical processor for this encode.
+        # lp=0 lets SVT-AV1 pick its level of parallelism from the core count.
         # tune=0 (VQ) favors perceptual quality over PSNR, which suits flat colors and
         # sharp edges (anime line art).
         "-svtav1-params", "lp=0:tune=0",
@@ -566,7 +566,7 @@ def convert_and_delete_to_webm(path: Path, recursive: bool = True) -> list[tuple
         # have odd source dimensions).
         "-vf", "scale=w='min(2560,iw)':h='min(1440,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
         "-c:a", "libopus",
-        "-b:a", "128k",
+        "-b:a", "96k",
         "-ac", "2"
     ]
     index = build_file_index(path, VIDEO_EXTENSIONS, recursive)

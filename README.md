@@ -105,7 +105,7 @@ Existing `.webp` files are converted to AVIF. On a 1680-image test set this redu
 
 ## Running without Docker
 
-You need Python 3.10 to 3.12, `pip install -r requirements.txt`, and `ffmpeg` (with `libsvtav1` and `libopus`) and `7zz` on `PATH`. Edit `curdir` first. Newer Python versions may need a C++ compiler to install `mojimoji`, a dependency of `cutlet`.
+You need Python 3.10 to 3.12, `pip install -r requirements.txt`, and `ffmpeg` (with `libsvtav1`, ideally SVT-AV1 4.x as in the image, and `libopus`) and `7zz` on `PATH`. Edit `curdir` first. Newer Python versions may need a C++ compiler to install `mojimoji`, a dependency of `cutlet`.
 
 ## Tests
 

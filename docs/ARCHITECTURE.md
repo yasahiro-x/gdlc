@@ -81,7 +81,9 @@ Encoding memory grows with pixel count, so a fixed worker count either wastes co
 
 Recently modified files and files with subtitle streams (checked with `ffprobe`) are skipped. All non-cover-art video and all audio streams are mapped. Output shorter than the source's stated duration (by more than 0.5 s or 1%) is discarded, because `ffmpeg` exits 0 on cut-off input. GIFs are exempt: they state no length, and a long final frame would be rejected wrongly.
 
-`libsvtav1` CRF 30, preset 4, `tune=0`, 10-bit `yuv420p10le`; `libopus` 128 kb/s stereo; scaled to fit 2560x1440 without upscaling, with even dimensions. Videos run one at a time because SVT-AV1 already uses every core (`lp=0`). A non-zero exit removes the partial output and keeps the original.
+`libsvtav1` CRF 32, preset 4, `tune=0`, 10-bit `yuv420p10le`; `libopus` 96 kb/s stereo; scaled to fit 2560x1440 without upscaling, with even dimensions. Videos run one at a time because SVT-AV1 already uses every core (`lp=0`). A non-zero exit removes the partial output and keeps the original.
+
+The Docker image builds SVT-AV1 and FFmpeg from source (tags in the `Dockerfile`), because Debian's packaged SVT-AV1 is several major versions behind and newer releases compress better at the same settings.
 
 ## Renaming
 
