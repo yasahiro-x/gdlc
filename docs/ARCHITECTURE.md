@@ -65,13 +65,13 @@ Checks `.jpg`, `.png` and `.webp` only. An image is deleted if it is exactly 120
 `convert_single_image`:
 
 0. `_recently_modified` skips files changed in the last 60 s.
-1. `_load_image` opens the file, failing on truncated data. BMP is decoded by `ffmpeg` first, because the bundled libvips cannot read it.
+1. `_load_image` opens the file, failing on truncated data. BMP is decoded by `ffmpeg` first, because the bundled libvips cannot read it; before encoding, only `ffprobe` reads a BMP's size, so it is decoded once.
 2. `_is_animated` skips multi-frame images (libvips page count, or the APNG `acTL` chunk). Skips count as failed in the report.
 3. EXIF rotation, ICC profile applied (`icc_transform`), sRGB, flatten onto white.
 4. `heifsave`: AV1, quality `AVIF_QUALITY`, 8-bit, 4:4:4 (`subsample_mode="off"`), metadata stripped.
 5. Release the image (Windows cannot delete an open file), copy timestamps, delete the original.
 
-Steps 3 and 4 run in a process of their own for each image (`script.py --encode <source> <target>`). One process encoding image after image kept growing until the kernel killed it; repeating a 100-image batch passed 9 GiB. A failed or killed encoder counts as a failed image and the run continues.
+Steps 3 and 4 run in an encoder process (`script.py --encode-worker`), one per worker thread, which takes one JSON `[source, target]` line per image on stdin and answers with one JSON line. Reusing it saves starting Python and libvips for every image. One process encoding image after image used to grow until the kernel killed it (repeating a 100-image batch passed 9 GiB), so after each image the encoder returns freed memory to the system (`malloc_trim`) and exits if it still holds more than 200 MiB (`_WORKER_MAX_RSS`, the base of the per-image memory estimate). Where it cannot read its memory use (no `/proc`), it exits after every image. A thread that must wait for memory stops its idle encoder first, because no reservation covers it, and all encoders are stopped when the image stage ends. A failed or killed encoder counts as a failed image and the run continues; the next image starts a new one.
 
 ### Memory budget
 
