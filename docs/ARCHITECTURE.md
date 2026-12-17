@@ -17,6 +17,7 @@ Everything lives in `script.py`. The `__main__` block extracts archives across `
 |---|---|---|---|
 | 1 | Extract archives | `unzip_files` | sequential |
 | 2 | Fix non-UTF-8 names | `sanitize_filenames` | sequential |
+| 2b | Delete `.part` files | `delete_part_files` | sequential |
 | 3 | Index images | `build_file_index` | single walk |
 | 4 | Delete placeholders and corrupt images | `delete_image_files_of_specific_dimensions` | thread pool |
 | 5 | Images to AVIF | `convert_images_to_avif` | thread pool |
@@ -37,6 +38,7 @@ The order matters:
 
 - Extraction runs first so extracted files go through every later stage. The archive list is built once, so an archive inside an archive waits for the next run.
 - Name sanitising runs after extraction, to catch bad names that came out of archives, and before the image and video stages, which would crash on them.
+- `.part` files are deleted before the media stages, so a folder holding only those is removed in stage 8. Ones changed in the last 60 s are skipped.
 - Stage 4 removes deleted entries from the list it is given (in place), so stage 5 never sees them.
 - Renaming runs after conversion. It includes `.webp` for animations that were not converted.
 
