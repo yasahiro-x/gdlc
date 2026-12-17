@@ -7,6 +7,7 @@ import sys
 # Must be set before `import pyvips` - libvips reads it once, at library init.
 os.environ.setdefault("VIPS_CONCURRENCY", "1")
 
+import ctypes
 import subprocess
 import time
 import json
@@ -336,12 +337,15 @@ def _available_memory() -> float:
 
 
 @contextmanager
-def _reserve(cost: int):
-    """Blocks until cost bytes fit in the memory budget. An image too big for the whole
-    budget still runs, alone."""
+def _reserve(cost: int, before_waiting=None):
+    """Blocks until cost bytes fit in the memory budget, calling before_waiting first if it
+    has to wait. An image too big for the whole budget still runs, alone."""
     global _memory_in_use
     with _memory:
-        _memory.wait_for(lambda: _memory_in_use == 0 or _memory_in_use + cost <= _memory_budget)
+        fits = lambda: _memory_in_use == 0 or _memory_in_use + cost <= _memory_budget
+        if not fits() and before_waiting:
+            before_waiting()
+        _memory.wait_for(fits)
         _memory_in_use += cost
     try:
         yield
@@ -371,16 +375,72 @@ def _encode(source: Path, target: Path):
     )
 
 
+# A worker still holding more than this after an image exits. It is the base of the
+# per-image estimate, so a worker kept alive fits inside its next image's reservation.
+_WORKER_MAX_RSS = _ENCODE_BASE_BYTES
+
+_thread_worker = threading.local()
+_workers: list[subprocess.Popen] = []
+_workers_lock = threading.Lock()
+
+
+def _encode_worker(requests, replies):
+    """Body of a `script.py --encode-worker` process: encodes each JSON [source, target] line
+    of requests and answers with one JSON line. Memory piles up in a process that encodes
+    image after image, so it exits after any image that leaves it above _WORKER_MAX_RSS."""
+    for line in requests:
+        source, target = json.loads(line)
+        reply = {}
+        try:
+            _encode(Path(source), Path(target))
+        except Exception as e:
+            reply["error"] = str(e)[-500:]
+        try:  # glibc keeps freed memory otherwise, which would make most workers exit
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass
+        rss_kib = _read_stats("/proc/self/status").get("VmRSS:")
+        if rss_kib is None or rss_kib * 1024 > _WORKER_MAX_RSS:
+            reply["exiting"] = True
+        replies.write(json.dumps(reply) + "\n")
+        replies.flush()
+        if "exiting" in reply:
+            return
+
+
+def _stop_worker():
+    """Lets this thread's encoder process exit, giving its memory back."""
+    worker = getattr(_thread_worker, "proc", None)
+    _thread_worker.proc = None
+    if worker and worker.poll() is None:
+        worker.stdin.close()  # the worker exits at the end of its input
+        worker.wait()
+
+
 def _encode_in_child(source: Path, target: Path):
-    """Runs _encode in a process of its own. Memory piles up in a process that encodes image
-    after image, until the system kills it; exiting gives all of it back."""
-    result = subprocess.run(
-        [sys.executable, __file__, "--encode", str(source), str(target)],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-    )
-    if result.returncode != 0:
-        output = result.stdout.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"encoder exited {result.returncode}: {output[-500:]}")
+    """Runs _encode in this thread's encoder process, starting one if needed. Reusing it saves
+    starting Python and libvips for every image; a killed one fails only its own image."""
+    worker = getattr(_thread_worker, "proc", None)
+    if worker is None or worker.poll() is not None:
+        worker = _thread_worker.proc = subprocess.Popen(
+            [sys.executable, __file__, "--encode-worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        with _workers_lock:
+            _workers.append(worker)
+    try:
+        worker.stdin.write(json.dumps([str(source), str(target)]).encode() + b"\n")
+        worker.stdin.flush()
+        reply = json.loads(worker.stdout.readline() or "null")
+    except (OSError, ValueError):
+        reply = None
+    if reply is None or reply.get("exiting"):
+        _thread_worker.proc = None
+        worker.kill()  # no-op if it already exited
+        code = worker.wait()
+        if reply is None:
+            raise RuntimeError(f"encoder exited {code}")
+    if "error" in reply:
+        raise RuntimeError(reply["error"])
 
 
 def convert_single_image(file: Path) -> tuple[int, int] | None:
@@ -395,13 +455,20 @@ def convert_single_image(file: Path) -> tuple[int, int] | None:
             return None
         old_size = file.stat().st_size
 
-        img = _load_image(file)
-        if _is_animated(file, img):
-            print(f"Skipping animated/multi-page image: {file}")
-            return None
-        pixels = img.width * img.height  # from the header; the child process decodes the image
-        del img  # release the file handle, or Windows refuses the unlink below
-        with _reserve(_ENCODE_BASE_BYTES + pixels * _ENCODE_BYTES_PER_PIXEL):
+        if file.suffix.lower() == ".bmp":
+            # One frame; ffprobe reads the size without the full ffmpeg decode _load_image does.
+            size = _ffprobe(file, "-select_streams", "v:0", "-show_entries", "stream=width,height")
+            width, height = map(int, size.split(","))
+            pixels = width * height
+        else:
+            img = _load_image(file)
+            if _is_animated(file, img):
+                print(f"Skipping animated/multi-page image: {file}")
+                return None
+            pixels = img.width * img.height  # from the header; the encoder process decodes the image
+            del img  # release the file handle, or Windows refuses the unlink below
+        # A waiting thread stops its idle encoder, whose memory no reservation covers.
+        with _reserve(_ENCODE_BASE_BYTES + pixels * _ENCODE_BYTES_PER_PIXEL, before_waiting=_stop_worker):
             new_filename = _claim_path(file.with_suffix(".avif"))
             _encode_in_child(file, new_filename)
 
@@ -468,14 +535,22 @@ def convert_images_to_avif(files: list[Path]) -> list[tuple[int, int] | None]:
     limit = "no memory limit" if _memory_budget == float("inf") else f"{_human_bytes(_memory_budget)} memory budget"
     print(f"Converting {total} images to avif (up to {WORKERS} workers, {limit})...")
     results = [None] * total
-    with _progress("Images", total) as tick, ThreadPoolExecutor(max_workers=WORKERS) as executor:
-        future_to_index = {executor.submit(convert_single_image, f): i for i, f in enumerate(files)}
-        # as_completed (not map/submission order) so progress reflects real completion
-        # order - if this stalls, whatever's missing from the count is the file that's
-        # stuck, not just the next one in the original list.
-        for future in as_completed(future_to_index):
-            results[future_to_index[future]] = future.result()
-            tick(future.result() is not None)
+    try:
+        with _progress("Images", total) as tick, ThreadPoolExecutor(max_workers=WORKERS) as executor:
+            future_to_index = {executor.submit(convert_single_image, f): i for i, f in enumerate(files)}
+            # as_completed (not map/submission order) so progress reflects real completion
+            # order - if this stalls, whatever's missing from the count is the file that's
+            # stuck, not just the next one in the original list.
+            for future in as_completed(future_to_index):
+                results[future_to_index[future]] = future.result()
+                tick(future.result() is not None)
+    finally:
+        # Encoder processes would otherwise sit idle, holding memory, through the video stage.
+        with _workers_lock:
+            workers, _workers[:] = list(_workers), []
+        for worker in workers:
+            worker.stdin.close()
+            worker.wait()
     return results
 
 
@@ -872,8 +947,11 @@ def process_folders(root: Path) -> dict:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--encode"]:  # see _encode_in_child
-        _encode(Path(sys.argv[2]), Path(sys.argv[3]))
+    if sys.argv[1:] == ["--encode-worker"]:  # see _encode_in_child
+        # Replies get their own copy of stdout; anything a library prints goes to stderr instead.
+        replies = os.fdopen(os.dup(1), "w")
+        os.dup2(2, 1)
+        _encode_worker(sys.stdin, replies)
         sys.exit()
 
     _katsu()  # a broken romaji install must stop the run here, not after files are converted

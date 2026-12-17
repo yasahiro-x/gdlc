@@ -27,6 +27,7 @@ State as of 2026-12-07. Several items are intended behaviour.
 - The budget ignores a container memory limit (`mem_limit`, `--memory`); it reads the host's available memory.
 - The budget counts on the ZFS cache shrinking as fast as encodes ask for memory.
 - Videos are not covered by the memory budget.
+- Encoder reuse is unmeasured: if an encoder holds more than 200 MiB even after `malloc_trim`, it exits after every image, as before, and saves nothing. An idle encoder (up to 200 MiB each) is not counted in the budget while its thread reads the next image's header.
 - A run killed mid-conversion can leave an empty or partial output next to the original; the next run then writes to a `_2` name.
 - `send_discord_report` catches only `URLError`/`HTTPError`; a malformed webhook URL raises.
 - The placeholder check skips `.jpeg`.

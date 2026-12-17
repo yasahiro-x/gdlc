@@ -2,6 +2,7 @@
 pyvips, cutlet, 7zz and ffmpeg are faked, so only the file handling is tested."""
 import contextlib
 import io
+import json
 import subprocess
 import sys
 import tempfile
@@ -136,13 +137,92 @@ size 4 5000
         self.assertIsNone(script.convert_single_image(self.make("a.png", "bad")))
         self.assertEqual(self.files(), {"a.avif": "a.avif", "a.png": "bad"})
 
+    def fake_workers(self, reply: bytes) -> list:
+        """Replaces encoder processes with fakes that copy source to target and answer with
+        reply (empty: die like a killed process). Returns the list of those started."""
+        started = []
+
+        class Pipe(io.BytesIO):
+            def close(self):  # keep what was written readable
+                pass
+
+        class Worker:
+            def __init__(self, cmd, **_):
+                self.stdin, self.code = Pipe(), None
+                started.append(self)
+
+            @property
+            def stdout(self):
+                return self
+
+            def readline(self):
+                source, target = json.loads(self.stdin.getvalue().splitlines()[-1])
+                if reply:
+                    Path(target).write_bytes(Path(source).read_bytes())
+                else:
+                    self.code = -9
+                return reply
+
+            def poll(self):
+                return self.code
+
+            def kill(self):
+                self.code = self.code or -15
+
+            def wait(self):
+                return self.code
+
+        patch = mock.patch.object(script.subprocess, "Popen", Worker)
+        patch.start()
+        self.addCleanup(patch.stop)
+        script._thread_worker.proc = None
+        return started
+
     def test_killed_encoder_keeps_the_original_and_no_output(self):
         source = self.make("a.png")
-        killed = lambda cmd, **_: subprocess.CompletedProcess(cmd, -9, b"")
+        self.fake_workers(b"")
         with mock.patch.object(script, "_encode_in_child", real_encode_in_child), \
-                mock.patch.object(script.subprocess, "run", killed):
+                self.assertRaisesRegex(RuntimeError, "encoder exited -9"):
+            real_encode_in_child(source, self.dir / "a.avif")
+        with mock.patch.object(script, "_encode_in_child", real_encode_in_child):
             self.assertIsNone(script.convert_single_image(source))
         self.assertEqual(self.files(), {"a.png": "a.png"})
+
+    def test_encoder_process_is_reused_until_it_exits(self):
+        for reply, expected in ((b"{}\n", 1), (b'{"exiting": true}\n', 2)):
+            started = self.fake_workers(reply)
+            with mock.patch.object(script, "_encode_in_child", real_encode_in_child):
+                for name in ("a.png", "b.png"):
+                    self.assertIsNotNone(script.convert_single_image(self.make(name)))
+            self.assertEqual(len(started), expected)
+            script._thread_worker.proc = None
+
+    def test_encode_worker_exits_once_it_holds_too_much_memory(self):
+        for name in ("a.png", "b.png"):
+            self.make(name)
+        requests = io.StringIO("".join(
+            json.dumps([str(self.dir / n), str(self.dir / f"{n}.avif")]) + "\n" for n in ("a.png", "b.png")))
+        for rss_kib, replies_expected in ((1024, ["{}", "{}"]), (10**9, ['{"exiting": true}'])):
+            requests.seek(0)
+            replies = io.StringIO()
+            with mock.patch.object(script, "_read_stats", lambda path: {"VmRSS:": rss_kib}):
+                script._encode_worker(requests, replies)
+            self.assertEqual(replies.getvalue().splitlines(), replies_expected)
+
+    def test_bmp_size_comes_from_ffprobe(self):
+        costs = []
+
+        @contextlib.contextmanager
+        def reserve(cost, **_):
+            costs.append(cost)
+            yield
+
+        copy = lambda source, target: target.write_bytes(source.read_bytes())
+        with mock.patch.object(script, "_ffprobe", lambda *a: "40,30"), \
+                mock.patch.object(script, "_reserve", reserve), \
+                mock.patch.object(script, "_encode_in_child", copy):
+            self.assertIsNotNone(script.convert_single_image(self.make("a.bmp")))
+        self.assertEqual(costs, [script._ENCODE_BASE_BYTES + 1200 * script._ENCODE_BYTES_PER_PIXEL])
 
     def test_animated_png_is_left_alone(self):
         chunk = b"\x00\x00\x00\x00acTL\x00\x00\x00\x00"
