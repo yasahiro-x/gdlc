@@ -17,7 +17,7 @@ State as of 2026-12-07. Several items are intended behaviour.
 
 ## Robustness
 
-- Skipped files (animated, recently modified, with subtitles) count as failed in the report, which turns red.
+- Skipped files (animated, over 16384 px, recently modified, with subtitles) count as failed in the report, which turns red.
 - Deleted placeholder and corrupt images are not counted in the report.
 - An archive whose own name is not valid UTF-8 is printed before names are sanitised, which would likely stop the run with `UnicodeEncodeError`.
 - A failed rename in `sanitize_filenames` is not caught: it ends that top-level folder's processing, or the whole run if the name is directly in the target folder.

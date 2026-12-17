@@ -69,6 +69,7 @@ Checks `.jpg`, `.png` and `.webp` only. An image is deleted if it is exactly 120
 0. `_recently_modified` skips files changed in the last 60 s.
 1. `_load_image` opens the file, failing on truncated data. BMP is decoded by `ffmpeg` first, because the bundled libvips cannot read it; before encoding, only `ffprobe` reads a BMP's size, so it is decoded once.
 2. `_is_animated` skips multi-frame images (libvips page count, or the APNG `acTL` chunk). Skips count as failed in the report.
+   Images wider or taller than 16384 px are skipped the same way: libvips `heifsave` refuses them ("image too large") whatever the encoder, and cannot write AVIF grids.
 3. EXIF rotation, ICC profile applied (`icc_transform`), sRGB, flatten onto white.
 4. `heifsave`: AV1, quality `AVIF_QUALITY`, 8-bit, 4:4:4 (`subsample_mode="off"`), metadata stripped.
 5. Release the image (Windows cannot delete an open file), copy timestamps, delete the original.

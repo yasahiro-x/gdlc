@@ -61,6 +61,7 @@ There are no command-line arguments.
 | `.jpg`, `.png`, `.webp` in an unrecognised format, older than 60 s | Treated as corrupt | Deleted |
 | `.jpg`, `.jpeg`, `.png`, `.webp`, `.tif`, `.tiff`, `.bmp` | AVIF, quality 55, full colour | Deleted |
 | Animated WebP or PNG, multi-page TIFF | Not converted | Kept |
+| Image wider or taller than 16384 px | Not converted (libvips heifsave limit) | Kept |
 | `.gif`, `.avi`, `.m4v`, `.mp4`, `.mov`, `.mkv`, `.wmv`, `.flv`, `.mpg`, `.mpeg`, `.3gp` | WebM, fitted within 2560x1440 | Deleted |
 | `.avif`, `.webp`, `.webm` | Renamed | Content unchanged |
 | `.part` (unfinished downloads), older than 60 s | Deleted | |
