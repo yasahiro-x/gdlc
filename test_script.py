@@ -231,6 +231,12 @@ size 4 5000
         self.assertIsNone(script.convert_single_image(source))
         self.assertEqual([p.name for p in self.dir.iterdir()], ["a.png"])
 
+    def test_image_over_heifsave_limit_is_left_alone(self):
+        source = self.make("a.png")
+        with mock.patch.object(FakeImage, "height", script._HEIFSAVE_MAX_SIDE + 1):
+            self.assertIsNone(script.convert_single_image(source))
+        self.assertEqual(self.files(), {"a.png": "a.png"})
+
     def test_video_output_never_replaces_or_removes_existing_webm(self):
         self.make("a.webm")
         source = self.make("a.mp4")

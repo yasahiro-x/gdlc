@@ -443,9 +443,13 @@ def _encode_in_child(source: Path, target: Path):
         raise RuntimeError(reply["error"])
 
 
+# libvips heifsave refuses any side longer than this ("image too large"), whatever the encoder.
+_HEIFSAVE_MAX_SIDE = 16384
+
+
 def convert_single_image(file: Path) -> tuple[int, int] | None:
     """Converts file to AVIF and replaces the original, reporting the size change.
-    Animated/multi-page images are left as they are. On failure (corrupt/unreadable
+    Animated/multi-page and oversized images are left as they are. On failure (corrupt/unreadable
     source, OS-level errors like ENAMETOOLONG), any partial output is cleaned up so it
     isn't left behind as clutter or mistaken for a real conversion; the original file is
     untouched either way."""
@@ -459,14 +463,17 @@ def convert_single_image(file: Path) -> tuple[int, int] | None:
             # One frame; ffprobe reads the size without the full ffmpeg decode _load_image does.
             size = _ffprobe(file, "-select_streams", "v:0", "-show_entries", "stream=width,height")
             width, height = map(int, size.split(","))
-            pixels = width * height
         else:
             img = _load_image(file)
             if _is_animated(file, img):
                 print(f"Skipping animated/multi-page image: {file}")
                 return None
-            pixels = img.width * img.height  # from the header; the encoder process decodes the image
+            width, height = img.width, img.height  # from the header; the encoder process decodes the image
             del img  # release the file handle, or Windows refuses the unlink below
+        if max(width, height) > _HEIFSAVE_MAX_SIDE:
+            print(f"Skipping image over {_HEIFSAVE_MAX_SIDE} px ({width}x{height}): {file}")
+            return None
+        pixels = width * height
         # A waiting thread stops its idle encoder, whose memory no reservation covers.
         with _reserve(_ENCODE_BASE_BYTES + pixels * _ENCODE_BYTES_PER_PIXEL, before_waiting=_stop_worker):
             new_filename = _claim_path(file.with_suffix(".avif"))
