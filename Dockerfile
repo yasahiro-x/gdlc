@@ -6,6 +6,7 @@ ARG SVTAV1_TAG=v4.3.0
 ARG FFMPEG_TAG=n9.1
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake nasm pkg-config git ca-certificates libopus-dev libdav1d-dev \
+    zlib1g-dev \
  && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 --branch "$SVTAV1_TAG" https://github.com/AOMediaCodec/SVT-AV1.git /src/svtav1 \
  && cmake -S /src/svtav1 -B /src/svtav1/build -DCMAKE_BUILD_TYPE=Release \
@@ -13,7 +14,8 @@ RUN git clone --depth 1 --branch "$SVTAV1_TAG" https://github.com/AOMediaCodec/S
  && cmake --build /src/svtav1/build -j"$(nproc)" \
  && cmake --install /src/svtav1/build
 # dav1d decodes AV1 inputs (FFmpeg has no native software AV1 decoder); the rest of the
-# decoders, the scale filter and the WebM muxer are built in by default.
+# decoders, the scale filter and the WebM muxer are built in by default. zlib is
+# autodetected and needed for PNG, which script.py uses to decode BMP.
 RUN git clone --depth 1 --branch "$FFMPEG_TAG" https://github.com/FFmpeg/FFmpeg.git /src/ffmpeg \
  && cd /src/ffmpeg \
  && PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig ./configure --prefix=/opt/ffmpeg \
