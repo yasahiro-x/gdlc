@@ -775,6 +775,22 @@ def rename_media_files(
     return count
 
 
+def delete_part_files(path: Path, recursive: bool = True) -> int:
+    """Deletes leftover .part files (unfinished downloads), skipping any still being written.
+    Returns the count of deleted files."""
+    count = 0
+    for file in build_file_index(path, {".part"}, recursive)[".part"]:
+        try:
+            if _recently_modified(file):
+                continue
+            file.unlink()
+            print(f"Deleted .part file: {file}")
+            count += 1
+        except Exception as e:
+            print(f"Error deleting {file}: {e}")
+    return count
+
+
 def delete_empty_folders(path: Path) -> int:
     """Deletes empty directories, deepest-first so cascading removals are caught.
     Returns the count of deleted folders."""
@@ -847,6 +863,7 @@ def send_discord_report(stats: dict, webhook_url: str):
                 "value": (
                     f"{stats['filenames_sanitized']} filenames sanitized\n"
                     f"{stats['files_renamed']} files renamed\n"
+                    f"{stats['part_files_deleted']} .part files deleted\n"
                     f"{stats['empty_folders_deleted']} empty folders removed\n"
                     f"{stats['folders_failed']} folders stopped by an error"
                 ),
@@ -899,6 +916,9 @@ def process_folder(folder: Path, root: Path, totals: dict):
         stage("Sanitizing filenames")
         totals["filenames_sanitized"] += sanitize_filenames(folder)
 
+    stage("Deleting .part files")
+    totals["part_files_deleted"] += delete_part_files(folder, recursive)
+
     stage("Indexing image files")
     images = build_file_index(folder, IMAGE_EXTENSIONS, recursive)
 
@@ -926,7 +946,7 @@ def process_folders(root: Path) -> dict:
     the next, then the files directly in root. An error in one folder doesn't stop the others.
     Returns the totals over all of them."""
     totals = {
-        "image_results": [], "video_results": [], "files_renamed": 0,
+        "image_results": [], "video_results": [], "files_renamed": 0, "part_files_deleted": 0,
         "empty_folders_deleted": 0, "folders_failed": 0,
     }
     stage("Sanitizing top-level names")

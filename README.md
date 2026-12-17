@@ -1,6 +1,6 @@
 # gdlc
 
-A one-shot batch job that shrinks a media collection **in place**. It extracts archives, removes placeholder and corrupt images, converts images to AVIF and videos to WebM (AV1 + Opus), tidies filenames (Japanese to romaji), deletes empty folders, and can post a summary to Discord.
+A one-shot batch job that shrinks a media collection **in place**. It extracts archives, removes placeholder and corrupt images, converts images to AVIF and videos to WebM (AV1 + Opus), tidies filenames (Japanese to romaji), deletes `.part` files and empty folders, and can post a summary to Discord.
 
 > **Warning: this is destructive.** Originals and archives are deleted after processing, and image conversion is lossy. Run it only on files you have a backup of. See [Known issues](docs/KNOWN_ISSUES.md).
 
@@ -63,6 +63,7 @@ There are no command-line arguments.
 | Animated WebP or PNG, multi-page TIFF | Not converted | Kept |
 | `.gif`, `.avi`, `.m4v`, `.mp4`, `.mov`, `.mkv`, `.wmv`, `.flv`, `.mpg`, `.mpeg`, `.3gp` | WebM, fitted within 2560x1440 | Deleted |
 | `.avif`, `.webp`, `.webm` | Renamed | Content unchanged |
+| `.part` (unfinished downloads), older than 60 s | Deleted | |
 | Empty folders | Removed | |
 
 - Other types (`.heic`, `.jxl`, `.ts`, `.rar` and so on) are left alone.

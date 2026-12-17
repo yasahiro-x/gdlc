@@ -5,6 +5,7 @@ State as of 2026-12-07. Several items are intended behaviour.
 ## Data or quality can be lost
 
 - A `.partial` archive is not retried automatically; rename it back. Its extracted files are processed as usual.
+- Every `.part` file older than 60 s is deleted, including one a stopped download could have resumed.
 - Any genuine 1200x630 `.jpg`, `.png` or `.webp` is deleted.
 - A GIF's pause on its last frame is shortened in the WebM.
 - A truncated GIF, or a truncated video whose container states no duration, is still converted and deleted if unchanged for 60 s. Do not run while something is writing to the folder.

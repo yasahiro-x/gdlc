@@ -393,7 +393,8 @@ size 4 5000
         )
 
     def test_each_top_level_folder_is_finished_before_the_next(self):
-        for name in ("B/b 1.png", "A/Set1/a 1.png", "A/Set2/a 2.png", "loose 1.png"):
+        for name in ("B/b 1.png", "A/Set1/a 1.png", "A/Set2/a 2.png", "loose 1.png",
+                     "A/dl/x.part", "loose.PART", "B/keep.partial"):
             self.make(name)
         (self.dir / "A/empty/deeper").mkdir(parents=True)
         (self.dir / "C").mkdir()
@@ -424,14 +425,16 @@ size 4 5000
         files = self.files()
         log = files.pop(script.RENAME_LOG).splitlines()  # one log, in the root
         self.assertEqual(
-            sorted(files), ["A/Set1/a_01.avif", "A/Set2/a_02.avif", "B/b_01.avif", "D_/d_01.avif", "loose_01.avif"]
+            sorted(files),
+            ["A/Set1/a_01.avif", "A/Set2/a_02.avif", "B/b_01.avif", "B/keep.partial", "D_/d_01.avif", "loose_01.avif"],
         )
         self.assertIn("A/Set1/a 1.avif\tA/Set1/a_01.avif", log)
         self.assertEqual(sorted(p.name for p in self.dir.iterdir() if p.is_dir()), ["A", "B", "D_"])
         self.assertEqual(len(totals["image_results"]), 5)
         self.assertEqual(
             {k: v for k, v in totals.items() if isinstance(v, int)},
-            {"filenames_sanitized": 1, "files_renamed": 5, "empty_folders_deleted": 3, "folders_failed": 0},
+            {"filenames_sanitized": 1, "files_renamed": 5, "part_files_deleted": 2,
+             "empty_folders_deleted": 4, "folders_failed": 0},
         )
 
     def test_error_in_one_folder_does_not_stop_the_others(self):
