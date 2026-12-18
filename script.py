@@ -19,7 +19,7 @@ import threading
 from contextlib import contextmanager
 from functools import cache
 from itertools import islice
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -816,11 +816,15 @@ def delete_empty_folders(path: Path) -> int:
 
 def _summarize_sizes(pairs: list[tuple[int, int]]) -> dict:
     """Aggregates (old_size, new_size) byte pairs into count, average % of
-    original size, and total bytes saved."""
+    original size, and total bytes before and after."""
     count = len(pairs)
     avg_proportion = (sum(new / old * 100 for old, new in pairs) / count) if count else 0.0
-    saved_bytes = sum(old - new for old, new in pairs)
-    return {"count": count, "avg_proportion": avg_proportion, "saved_bytes": saved_bytes}
+    return {
+        "count": count,
+        "avg_proportion": avg_proportion,
+        "old_bytes": sum(old for old, _ in pairs),
+        "new_bytes": sum(new for _, new in pairs),
+    }
 
 
 def _human_bytes(n: int) -> str:
@@ -833,61 +837,83 @@ def _human_bytes(n: int) -> str:
     return f"{size:.1f} TB"
 
 
+def _human_duration(seconds: float) -> str:
+    """Formats seconds as e.g. 1h 4m 5s, 2m 42s or 9s."""
+    m, s = divmod(round(seconds), 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}h {m}m {s}s"
+    return f"{m}m {s}s" if m else f"{s}s"
+
+
+def _discord_embed(stats: dict) -> dict:
+    """Builds the report embed. Zero counts are left out so what did happen stands out."""
+    if stats["folders_failed"]:
+        color = 0xED4245  # red: a whole folder was skipped
+    elif stats["images_failed"] or stats["videos_failed"]:
+        color = 0xFEE75C  # yellow: some files failed, the rest went through
+    else:
+        color = 0x57F287
+
+    converted = stats["images_converted"] + stats["videos_converted"]
+    saved = (stats["images_old_bytes"] + stats["videos_old_bytes"]
+             - stats["images_new_bytes"] - stats["videos_new_bytes"])
+    duration = _human_duration(stats["duration_seconds"])
+    if converted:
+        description = f"**{_human_bytes(saved)} saved** · {converted:,} files · {duration}"
+    else:
+        description = f"Nothing converted · {duration}"
+
+    fields = []
+    if stats["folders_failed"]:
+        fields.append({
+            "name": "Errors",
+            "value": f"**{stats['folders_failed']:,} folders stopped by an error**",
+            "inline": False,
+        })
+    for kind in ("images", "videos"):
+        done, failed = stats[f"{kind}_converted"], stats[f"{kind}_failed"]
+        if not done and not failed:
+            continue
+        lines = [f"{done:,} converted"]
+        if failed:
+            lines.append(f"**{failed:,} failed**")
+        old, new = stats[f"{kind}_old_bytes"], stats[f"{kind}_new_bytes"]
+        if old:
+            # Totals, not an average of per-file ratios, so the numbers add up to "saved".
+            lines.append(f"{(new / old - 1) * 100:+.1f}% · {_human_bytes(old)} → {_human_bytes(new)}")
+        fields.append({"name": kind.capitalize(), "value": "\n".join(lines), "inline": True})
+    archives = [f"{n:,} {label}" for n, label in (
+        (stats["archives_extracted"], "extracted"),
+        (stats["archives_skipped"], "skipped"),
+    ) if n]
+    if archives:
+        fields.append({"name": "Archives", "value": "\n".join(archives), "inline": True})
+
+    embed = {
+        "title": "gdlc conversion report",
+        "description": description,
+        "color": color,
+        "fields": fields,
+        # Discord shows this in each reader's own timezone.
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    housekeeping = " · ".join(f"{n:,} {label}" for n, label in (
+        (stats["filenames_sanitized"], "filenames sanitized"),
+        (stats["files_renamed"], "renamed"),
+        (stats["part_files_deleted"], ".part files deleted"),
+        (stats["empty_folders_deleted"], "empty folders removed"),
+    ) if n)
+    if housekeeping:
+        embed["footer"] = {"text": housekeeping}
+    return embed
+
+
 def send_discord_report(stats: dict, webhook_url: str):
     """POSTs a summary embed of the run's conversion metrics to a Discord webhook.
     Logs and swallows any failure - a failed notification shouldn't fail a run whose
     actual work (file conversion) already completed."""
-    ok = stats["images_failed"] == 0 and stats["videos_failed"] == 0 and stats["folders_failed"] == 0
-    embed = {
-        "title": "gdlc conversion report",
-        "color": 0x57F287 if ok else 0xED4245,
-        "fields": [
-            {
-                "name": "Images",
-                "value": (
-                    f"{stats['images_converted']} converted, {stats['images_failed']} failed\n"
-                    f"avg {stats['images_avg_pct']:.1f}% of original size\n"
-                    f"saved {_human_bytes(stats['images_saved_bytes'])}"
-                ),
-                "inline": True,
-            },
-            {
-                "name": "Videos",
-                "value": (
-                    f"{stats['videos_converted']} converted, {stats['videos_failed']} failed\n"
-                    f"avg {stats['videos_avg_pct']:.1f}% of original size\n"
-                    f"saved {_human_bytes(stats['videos_saved_bytes'])}"
-                ),
-                "inline": True,
-            },
-            {
-                "name": "Archives",
-                "value": f"{stats['archives_extracted']} extracted, {stats['archives_skipped']} skipped",
-                "inline": True,
-            },
-            {
-                "name": "Housekeeping",
-                "value": (
-                    f"{stats['filenames_sanitized']} filenames sanitized\n"
-                    f"{stats['files_renamed']} files renamed\n"
-                    f"{stats['part_files_deleted']} .part files deleted\n"
-                    f"{stats['empty_folders_deleted']} empty folders removed\n"
-                    f"{stats['folders_failed']} folders stopped by an error"
-                ),
-                "inline": True,
-            },
-            {
-                "name": "Total space saved",
-                "value": _human_bytes(stats["images_saved_bytes"] + stats["videos_saved_bytes"]),
-                "inline": True,
-            },
-            {
-                "name": "Duration",
-                "value": f"{stats['duration_seconds']:.0f}s",
-                "inline": True,
-            },
-        ],
-    }
+    embed = _discord_embed(stats)
 
     body = json.dumps({"embeds": [embed]}).encode("utf-8")
     request = urllib.request.Request(
@@ -1010,8 +1036,8 @@ if __name__ == "__main__":
         ):
             stats[f"{kind}_converted"] = summary["count"]
             stats[f"{kind}_failed"] = len(results) - summary["count"]
-            stats[f"{kind}_avg_pct"] = summary["avg_proportion"]
-            stats[f"{kind}_saved_bytes"] = summary["saved_bytes"]
+            stats[f"{kind}_old_bytes"] = summary["old_bytes"]
+            stats[f"{kind}_new_bytes"] = summary["new_bytes"]
         stage("Sending Discord report")
         send_discord_report(stats, DISCORD_WEBHOOK_URL)
     else:
