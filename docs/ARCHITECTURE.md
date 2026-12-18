@@ -103,7 +103,7 @@ Within a folder, collisions with any existing name (compared ignoring case) get 
 
 ## Discord report
 
-One embed with image, video, archive and housekeeping counts, space saved and duration. Green if nothing failed to convert and no folder was stopped by an error, red otherwise. A custom `User-Agent` is required because Cloudflare rejects Python's default.
+One embed (built by `_discord_embed`). The description leads with total space saved, files converted and duration. Fields for images and videos show counts and the total size before → after (from summed bytes, not an average of per-file ratios); archives and folder errors get fields only when non-zero. Non-zero housekeeping counts go in the footer, and the timestamp shows in each reader's timezone. Zero counts are left out everywhere. Green if nothing failed, yellow if some files failed, red if a folder was stopped by an error. A custom `User-Agent` is required because Cloudflare rejects Python's default.
 
 ## Deliberate choices (keep these)
 

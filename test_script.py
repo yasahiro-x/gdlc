@@ -460,5 +460,34 @@ size 4 5000
         self.assertEqual(len(totals["image_results"]), 2)  # work done before the error still counts
 
 
+class DiscordEmbedTests(unittest.TestCase):
+    STATS = {
+        "images_converted": 4, "images_failed": 0, "images_old_bytes": 4000, "images_new_bytes": 1000,
+        "videos_converted": 0, "videos_failed": 0, "videos_old_bytes": 0, "videos_new_bytes": 0,
+        "archives_extracted": 0, "archives_skipped": 0, "filenames_sanitized": 0, "files_renamed": 4,
+        "part_files_deleted": 0, "empty_folders_deleted": 0, "folders_failed": 0, "duration_seconds": 162.4,
+    }
+
+    def test_clean_run_hides_zero_counts(self):
+        embed = script._discord_embed(self.STATS)
+        self.assertEqual(embed["color"], 0x57F287)
+        self.assertEqual(embed["description"], "**2.9 KB saved** · 4 files · 2m 42s")
+        self.assertEqual(embed["fields"], [
+            {"name": "Images", "value": "4 converted\n-75.0% · 3.9 KB → 1000.0 B", "inline": True},
+        ])
+        self.assertEqual(embed["footer"], {"text": "4 renamed"})
+
+    def test_failures_set_colour_and_show(self):
+        embed = script._discord_embed({**self.STATS, "videos_failed": 1})
+        self.assertEqual(embed["color"], 0xFEE75C)
+        self.assertEqual(embed["fields"][1], {"name": "Videos", "value": "0 converted\n**1 failed**", "inline": True})
+        embed = script._discord_embed({**self.STATS, "folders_failed": 2})
+        self.assertEqual(embed["color"], 0xED4245)
+        self.assertEqual(embed["fields"][0]["name"], "Errors")
+
+    def test_durations(self):
+        self.assertEqual([script._human_duration(s) for s in (9, 162.4, 3845)], ["9s", "2m 42s", "1h 4m 5s"])
+
+
 if __name__ == "__main__":
     unittest.main()
