@@ -60,6 +60,7 @@ There are no command-line arguments.
 | `.jpg`, `.png`, `.webp` exactly 1200x630 | Treated as placeholders | Deleted |
 | `.jpg`, `.png`, `.webp` in an unrecognised format, older than 60 s | Treated as corrupt | Deleted |
 | `.jpg`, `.jpeg`, `.png`, `.webp`, `.tif`, `.tiff`, `.bmp` | AVIF, quality 55, full colour | Deleted |
+| `.cbz` | Same name, with its `.jpg`, `.jpeg`, `.png`, `.webp`, `.tif`, `.tiff` and `.bmp` pages converted to AVIF | Replaced once the new archive is complete |
 | Animated WebP or PNG, multi-page TIFF | Not converted | Kept |
 | Image wider or taller than 16384 px | Not converted (libvips heifsave limit) | Kept |
 | `.gif`, `.avi`, `.m4v`, `.mp4`, `.mov`, `.mkv`, `.wmv`, `.flv`, `.mpg`, `.mpeg`, `.3gp` | WebM, fitted within 2560x1440 | Deleted |
@@ -67,13 +68,15 @@ There are no command-line arguments.
 | `.part` (unfinished downloads), older than 60 s | Deleted | |
 | Empty folders | Removed | |
 
-- Other types (`.heic`, `.jxl`, `.ts`, `.rar` and so on) are left alone.
+- Your comic reader must support AVIF to open converted `.cbz` files.
+- Inside a `.cbz`, page order, folders and other files (such as `ComicInfo.xml`) are kept, nothing is deleted or tidied, and pages that can't be converted stay as they are.
+- Other types (`.heic`, `.jxl`, `.ts`, `.rar`, `.cbr` and so on) are left alone.
 - Existing `.avif` and `.webm` files are not re-encoded.
-- Images and videos changed in the last 60 s are skipped until a later run.
+- Images, comics and videos changed in the last 60 s are skipped until a later run.
 - Videos with subtitles are not converted. All audio tracks are kept, downmixed to stereo.
 - Embedded colour profiles are applied (converted to sRGB) before metadata is removed.
 - Image conversion applies EXIF rotation, converts to sRGB, flattens transparency onto white and strips metadata.
-- Nothing is overwritten, including names differing only in letter case: if a name is taken, the new file or folder gets `_2`, `_3` and so on.
+- Apart from converted `.cbz` files, nothing is overwritten, including names differing only in letter case: if a name is taken, the new file or folder gets `_2`, `_3` and so on.
 
 ## Order of work
 

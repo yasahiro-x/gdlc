@@ -21,6 +21,7 @@ Everything lives in `script.py`. The `__main__` block extracts archives across `
 | 3 | Index images | `build_file_index` | single walk |
 | 4 | Delete placeholders and corrupt images | `delete_image_files_of_specific_dimensions` | thread pool |
 | 5 | Images to AVIF | `convert_images_to_avif` | thread pool |
+| 5b | `.cbz` pages to AVIF | `convert_comic` | one comic at a time, pages in the thread pool |
 | 6 | Videos to WebM | `convert_and_delete_to_webm` | one file at a time |
 | 7 | Rename `.avif`/`.webp`/`.webm` | `rename_media_files` | sequential |
 | 8 | Remove empty folders | `delete_empty_folders` | sequential, deepest first |
@@ -44,7 +45,7 @@ The order matters:
 
 ## Output safety
 
-`_claim_path` atomically creates a new empty file or folder, adding `_2`, `_3` and so on if the name is taken. Every conversion and extraction writes only to a claimed path, so cleanup after a failure removes only what this run created. An original is deleted as the last step that can fail.
+`_claim_path` atomically creates a new empty file or folder, adding `_2`, `_3` and so on if the name is taken. Every conversion and extraction writes only to a claimed path, so cleanup after a failure removes only what this run created. An original is deleted as the last step that can fail. A `.cbz` keeps its name, so its finished copy replaces it in one step (`os.replace`) instead.
 
 ## Archive extraction
 
@@ -79,6 +80,18 @@ Steps 3 and 4 run in an encoder process (`script.py --encode-worker`), one per w
 ### Memory budget
 
 Encoding memory grows with pixel count, so a fixed worker count either wastes cores or runs out of memory. At the start of the stage (so once per folder) the budget is set to 75% of `MemAvailable` plus the part of the ZFS cache that can be released (`size` minus `c_min` in `arcstats`). `_reserve` makes each worker wait until its image's estimated cost (200 MiB plus 42 bytes per pixel, which covers measured peaks from 1.4 to 60 megapixels, mostly WebP) fits. An image larger than the whole budget runs alone. Where `/proc/meminfo` does not exist (Windows), there is no limit.
+
+## Comic conversion
+
+`convert_comic` handles one `.cbz` at a time:
+
+1. `_recently_modified` skips files changed in the last 60 s.
+2. Pages are picked by extension (`IMAGE_EXTENSIONS`, without macOS `._` files) and extracted with `zipfile` to a temp folder outside `curdir`, so a killed run leaves no loose pages there. They are named by their position in the archive, because names inside it can clash or be invalid, and get the comic's modified time, or the 60 s check would skip them.
+3. `convert_images_to_avif` converts them. If none convert, the comic is not touched, so later runs don't rewrite it.
+4. Every entry is written in its original order to a claimed `<name>.cbz.part`: AVIF pages uncompressed, the rest as before. A killed run's `.part` file is deleted by stage 2b of a later run.
+5. Timestamps are copied and `os.replace` swaps the new archive in.
+
+Pages never reach the placeholder or renaming stages. They count as images in the report; a comic that fails or is skipped counts as one failed image.
 
 ## Video conversion
 

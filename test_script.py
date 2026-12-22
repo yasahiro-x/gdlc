@@ -3,6 +3,7 @@ pyvips, cutlet, 7zz and ffmpeg are faked, so only the file handling is tested.""
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import threading
 import time
 import types
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -442,6 +444,78 @@ size 4 5000
             {"filenames_sanitized": 1, "files_renamed": 5, "part_files_deleted": 2,
              "empty_folders_deleted": 4, "folders_failed": 0},
         )
+
+    def make_comic(self, name: str, entries: dict[str, str]) -> Path:
+        path = self.dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.comment = b"tags"
+            for entry, data in entries.items():
+                z.writestr(entry, data)
+        return path
+
+    def test_comic_pages_are_converted_in_place(self):
+        comic = self.make_comic("a.cbz", {
+            "ch1/": "", "ch1/p2.png": "two", "ch1/P2.jpg": "two again", "ch1/p1.JPG": "one",
+            "ch1/p3.png": "bad", "p4.avif": "four", "__MACOSX/._p1.jpg": "junk", "ComicInfo.xml": "<info/>",
+        })
+        results = script.convert_comic(comic)
+        self.assertEqual([r is not None for r in results], [True, True, True, False])
+        self.assertEqual([p.name for p in self.dir.iterdir()], ["a.cbz"])
+        with zipfile.ZipFile(comic) as z:
+            self.assertEqual([(n, z.read(n).decode()) for n in z.namelist()], [
+                ("ch1/", ""), ("ch1/p2.avif", "two"), ("ch1/P2_2.avif", "two again"), ("ch1/p1.avif", "one"),
+                ("ch1/p3.png", "bad"), ("p4.avif", "four"), ("__MACOSX/._p1.jpg", "junk"), ("ComicInfo.xml", "<info/>"),
+            ])
+            self.assertEqual(z.comment, b"tags")
+            self.assertEqual(z.getinfo("ch1/p1.avif").compress_type, zipfile.ZIP_STORED)
+            self.assertEqual(z.getinfo("ComicInfo.xml").compress_type, zipfile.ZIP_DEFLATED)
+
+        before = comic.read_bytes()  # only the bad page is left: nothing to gain from a rewrite
+        self.assertEqual(script.convert_comic(comic), [None])
+        self.assertEqual(comic.read_bytes(), before)
+
+    def test_comic_that_cannot_be_converted_is_left_alone(self):
+        self.make("fake.cbz", "Rar!")
+        cut = self.make_comic("damaged.cbz", {"p1.png": "page one " * 20})
+        data = bytearray(cut.read_bytes())
+        data[40] ^= 0xFF  # inside the page's compressed data
+        cut.write_bytes(data)
+        self.make_comic("text.cbz", {"readme.txt": "no pages"})
+        before = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+        self.assertEqual(script.convert_comic(self.dir / "fake.cbz"), [None])
+        self.assertEqual(script.convert_comic(cut), [None])
+        self.assertEqual(script.convert_comic(self.dir / "text.cbz"), [])
+        self.assertEqual({p.name: p.read_bytes() for p in self.dir.iterdir()}, before)
+
+    def test_failed_comic_write_keeps_the_original(self):
+        comic = self.make_comic("a.cbz", {"p1.png": "one"})
+        self.make("a.cbz.part", "mine")
+        before = comic.read_bytes()
+        for target, name in ((script.zipfile.ZipFile, "writestr"), (script.os, "replace")):
+            with mock.patch.object(target, name, side_effect=OSError("disk full")):
+                self.assertEqual(script.convert_comic(comic), [None])
+            self.assertEqual(comic.read_bytes(), before)
+            self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["a.cbz", "a.cbz.part"])
+            self.assertEqual((self.dir / "a.cbz.part").read_text(), "mine")
+
+    def test_comic_keeps_its_modified_time_and_respects_the_age_check(self):
+        comic = self.make_comic("a.cbz", {"p1.png": "one"})
+        with mock.patch.object(script, "_STABLE_AGE_SECONDS", 60):
+            self.assertEqual(script.convert_comic(comic), [None])  # just written
+            hour_ago = time.time() - 3600
+            os.utime(comic, (hour_ago, hour_ago))
+            self.assertIsNotNone(script.convert_comic(comic)[0])  # its pages must count as old too
+        self.assertAlmostEqual(comic.stat().st_mtime, hour_ago, delta=2)
+
+    def test_comics_are_converted_in_every_folder(self):
+        self.make_comic("A/sub/My Comic 1.CBZ", {"p1.png": "one"})
+        self.make_comic("loose.cbz", {"p1.png": "one", "p2.png": "two"})
+        totals = script.process_folders(self.dir)
+        self.assertEqual(len([r for r in totals["image_results"] if r]), 3)
+        for name in ("A/sub/My Comic 1.CBZ", "loose.cbz"):
+            with zipfile.ZipFile(self.dir / name) as z:
+                self.assertIn("p1.avif", z.namelist())
 
     def test_error_in_one_folder_does_not_stop_the_others(self):
         self.make("A/a.png")
