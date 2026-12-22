@@ -52,6 +52,12 @@ jobs:
             touch -d "1 hour ago" e.png   # the zip keeps this time
             7zz a d.zip e.png > /dev/null
             rm e.png
+            mkdir /tmp/comic && cd /tmp/comic
+            gen -frames:v 1 p1.jpg
+            gen -frames:v 1 p2.png
+            echo "<ComicInfo/>" > ComicInfo.xml
+            7zz a -tzip /data/comic.cbz . > /dev/null
+            cd /data
             touch -d "1 hour ago" ./*   # newer files are skipped as "still downloading"
           '
           docker run --rm -v "$PWD/smoke:/data" gdlc
@@ -59,6 +65,8 @@ jobs:
           for f in a.avif b.avif c.webm Yoru_no.avif d/e.avif; do
             test -s "smoke/$f" || { echo "missing: $f"; exit 1; }
           done
+          test "$(unzip -Z1 smoke/comic.cbz | sort | xargs)" = "ComicInfo.xml p1.avif p2.avif"
+          unzip -p smoke/comic.cbz p1.avif | head -c 12 | grep -q ftypavif
 
       - name: Push to GitHub Container Registry
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

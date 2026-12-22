@@ -21,7 +21,7 @@ Update these when behaviour changes.
 ## Rules
 
 - The script deletes files. Never run it against real data; test on a temporary copy.
-- Never delete or overwrite a file or folder the script did not create in this run. Create output paths with `_claim_path`.
+- Never delete or overwrite a file or folder the script did not create in this run. Create output paths with `_claim_path`. The one exception: `convert_comic` replaces a `.cbz` with its finished converted copy (`os.replace`).
 - Delete an original only after its replacement has been written successfully.
 - One bad file must not abort the batch: catch, log, continue.
 - Compare filenames ignoring case; media folders are often Windows drives.

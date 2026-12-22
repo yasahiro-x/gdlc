@@ -26,6 +26,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import pyvips
 import re
 import shutil
+import tempfile
+import zipfile
 
 curdir = Path("/data")
 
@@ -561,6 +563,66 @@ def convert_images_to_avif(files: list[Path]) -> list[tuple[int, int] | None]:
     return results
 
 
+def convert_comic(file: Path) -> list[tuple[int, int] | None]:
+    """Converts the pages inside a .cbz to AVIF and replaces the archive under its own name.
+    Everything else in it (order, folders, dates, other files, comment) is kept, as are pages
+    that can't be converted. Returns each page's result as convert_images_to_avif does, or
+    [None] if the comic was skipped or failed; the original is untouched then."""
+    new_file = None
+    try:
+        if _recently_modified(file):
+            return [None]
+        print(f"Converting comic: {file}", flush=True)
+        # Outside the target folder, so a killed run leaves no loose pages in it.
+        with zipfile.ZipFile(file) as old, tempfile.TemporaryDirectory() as tmp:
+            entries = old.infolist()
+            pages = {}  # position in the archive -> extracted page
+            for i, entry in enumerate(entries):
+                ext = os.path.splitext(entry.filename)[1].lower()
+                # "._" files are macOS metadata named after the real page.
+                if ext not in IMAGE_EXTENSIONS or os.path.basename(entry.filename).startswith("._"):
+                    continue
+                # Named by position: names inside an archive can clash, be invalid or point elsewhere.
+                pages[i] = Path(tmp) / f"{i}{ext}"
+                with old.open(entry) as source, open(pages[i], "wb") as target:
+                    shutil.copyfileobj(source, target)
+                shutil.copystat(file, pages[i])  # a new file would be skipped as still downloading
+            if not pages:
+                return []
+
+            results = convert_images_to_avif(list(pages.values()))
+            converted = {i: page.with_suffix(".avif") for (i, page), r in zip(pages.items(), results) if r}
+            if not converted:
+                return results
+
+            occupied = {entry.filename.lower() for entry in entries}
+            # .part: if this run is killed, a later one deletes it.
+            new_file = _claim_path(file.with_name(f"{file.name}.part"))
+            with zipfile.ZipFile(new_file, "w") as new:
+                new.comment = old.comment
+                for i, entry in enumerate(entries):
+                    name, data, compression = entry.filename, None, entry.compress_type
+                    if i in converted:
+                        name = _disambiguate(f"{os.path.splitext(name)[0]}.avif", occupied)
+                        occupied.add(name.lower())
+                        data, compression = converted[i].read_bytes(), zipfile.ZIP_STORED
+                    info = zipfile.ZipInfo(name, entry.date_time)
+                    info.compress_type = compression
+                    info.create_system, info.external_attr = entry.create_system, entry.external_attr
+                    new.writestr(info, old.read(entry) if data is None else data)
+
+        # After the with: Windows can't replace an open file.
+        shutil.copystat(file, new_file)
+        os.replace(new_file, file)
+        print(f"Converted comic: {file} ({len(converted)}/{len(pages)} pages)")
+        return results
+    except Exception as e:
+        print(f"Error converting comic {file}: {e}")
+        if new_file:
+            new_file.unlink(missing_ok=True)
+        return [None]
+
+
 def _ffprobe(file: Path, *args: str) -> str:
     return subprocess.run(
         ["ffprobe", "-v", "error", *args, "-of", "csv=p=0", str(file)],
@@ -962,6 +1024,10 @@ def process_folder(folder: Path, root: Path, totals: dict):
 
     stage("Converting images to avif")
     totals["image_results"] += convert_images_to_avif([f for files in images.values() for f in files])
+
+    stage("Converting .cbz pages to avif")
+    for comic in build_file_index(folder, {".cbz"}, recursive)[".cbz"]:
+        totals["image_results"] += convert_comic(comic)
 
     stage("Converting videos to webm")
     totals["video_results"] += convert_and_delete_to_webm(folder, recursive)
