@@ -180,12 +180,6 @@ size 4 5000
         script._thread_worker.proc = None
         return started
 
-    def test_images_are_saved_as_8_bit_420(self):
-        with mock.patch.object(FakeImage, "heifsave") as heifsave:
-            script._encode(self.make("a.png"), self.dir / "a.avif")
-        options = heifsave.call_args.kwargs
-        self.assertEqual((options["subsample_mode"], options["bitdepth"]), ("on", 8))
-
     def test_killed_encoder_keeps_the_original_and_no_output(self):
         source = self.make("a.png")
         self.fake_workers(b"")

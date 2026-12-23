@@ -72,7 +72,7 @@ Checks `.jpg`, `.png` and `.webp` only. An image is deleted if it is exactly 120
 2. `_is_animated` skips multi-frame images (libvips page count, or the APNG `acTL` chunk). Skips count as failed in the report.
    Images wider or taller than 16384 px are skipped the same way: libvips `heifsave` refuses them ("image too large") whatever the encoder, and cannot write AVIF grids.
 3. EXIF rotation, ICC profile applied (`icc_transform`), sRGB, flatten onto white.
-4. `heifsave`: AV1, quality `AVIF_QUALITY`, 8-bit, 4:2:0 (`subsample_mode="on"`, needed by Android's AVIF decoders), metadata stripped.
+4. `heifsave`: AV1, quality `AVIF_QUALITY`, 8-bit, 4:4:4 (`subsample_mode="off"`), metadata stripped.
 5. Release the image (Windows cannot delete an open file), copy timestamps, delete the original.
 
 Steps 3 and 4 run in an encoder process (`script.py --encode-worker`), one per worker thread, which takes one JSON `[source, target]` line per image on stdin and answers with one JSON line. Reusing it saves starting Python and libvips for every image. One process encoding image after image used to grow until the kernel killed it (repeating a 100-image batch passed 9 GiB), so after each image the encoder returns freed memory to the system (`malloc_trim`) and exits if it still holds more than 200 MiB (`_WORKER_MAX_RSS`, the base of the per-image memory estimate). Where it cannot read its memory use (no `/proc`), it exits after every image. A thread that must wait for memory stops its idle encoder first, because no reservation covers it, and all encoders are stopped when the image stage ends. A failed or killed encoder counts as a failed image and the run continues; the next image starts a new one.

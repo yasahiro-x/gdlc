@@ -48,7 +48,7 @@ There are no command-line arguments.
 |---|---|---|
 | Target folder | `curdir` in `script.py` | `/data` |
 | Discord report | `DISCORD_WEBHOOK_URL` env var | unset (report skipped) |
-| AVIF quality | `AVIF_QUALITY` constant | 60 |
+| AVIF quality | `AVIF_QUALITY` constant | 55 |
 | Image worker threads | `WORKERS` constant | Logical processors minus 2, at least 1; fewer images encode at once if memory is short |
 | libvips threads per operation | `VIPS_CONCURRENCY` env var | `1` |
 
@@ -59,7 +59,7 @@ There are no command-line arguments.
 | `.zip`, `.7z` | Extracted into a new folder named after the archive | Deleted if extracted cleanly; kept as `.partial` if there were errors |
 | `.jpg`, `.png`, `.webp` exactly 1200x630 | Treated as placeholders | Deleted |
 | `.jpg`, `.png`, `.webp` in an unrecognised format, older than 60 s | Treated as corrupt | Deleted |
-| `.jpg`, `.jpeg`, `.png`, `.webp`, `.tif`, `.tiff`, `.bmp` | AVIF, quality 60, half-resolution colour (4:2:0) | Deleted |
+| `.jpg`, `.jpeg`, `.png`, `.webp`, `.tif`, `.tiff`, `.bmp` | AVIF, quality 55, full colour | Deleted |
 | `.cbz` | Same name, with its `.jpg`, `.jpeg`, `.png`, `.webp`, `.tif`, `.tiff` and `.bmp` pages converted to AVIF | Replaced once the new archive is complete |
 | Animated WebP or PNG, multi-page TIFF | Not converted | Kept |
 | Image wider or taller than 16384 px | Not converted (libvips heifsave limit) | Kept |
@@ -106,7 +106,7 @@ Japanese names are transliterated if they contain kana, or kanji mixed with Lati
 
 ## Migrating an existing collection
 
-Existing `.webp` files are converted to AVIF. On a 1680-image test set this reduced 392 MB to 167 MB (measured at quality 55; the current setting, 60, was about 8 points of the original size larger in sampling). It took about 25 minutes on Windows with 8 workers. See [Image quality](docs/QUALITY.md) before deleting your backup.
+Existing `.webp` files are converted to AVIF. On a 1680-image test set this reduced 392 MB to 167 MB (measured with half-colour AVIF; full colour, the current setting, was about 2 points of the original size larger in sampling). It took about 25 minutes on Windows with 8 workers. See [Image quality](docs/QUALITY.md) before deleting your backup.
 
 ## Running without Docker
 
