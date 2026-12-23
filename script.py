@@ -272,7 +272,7 @@ def delete_image_files_of_specific_dimensions(
     return count
 
 
-AVIF_QUALITY = 55
+AVIF_QUALITY = 60
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"}
 # .ts is left out on purpose: it is just as often TypeScript source.
@@ -372,7 +372,7 @@ def _encode(source: Path, target: Path):
         Q=AVIF_QUALITY,
         compression="av1",
         bitdepth=8,
-        subsample_mode="off",  # 4:4:4; the default halves colour resolution, blurring coloured lines
+        subsample_mode="on",  # 4:2:0: Android's AVIF decoders fail on 4:4:4, which "auto" can pick
         keep="none",  # drop EXIF/XMP cruft that inflates file size for no visual benefit
     )
 

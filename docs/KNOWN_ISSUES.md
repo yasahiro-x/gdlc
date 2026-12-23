@@ -14,6 +14,7 @@ State as of 2026-12-07. Several items are intended behaviour.
 - An AVIF page in a `.cbz` that is misnamed (e.g. `.jpg`) is compressed again.
 - Transparency is flattened onto white.
 - Colours outside sRGB are clipped when a wide-gamut profile is converted.
+- Colour is stored at half resolution (4:2:0) so that Android can open the files, which softens thin coloured lines. See [Image quality](QUALITY.md).
 - A converted file is kept even if it is larger than the original.
 - Video conversion is lossy, capped at 2560x1440, and downmixes audio to stereo.
 
