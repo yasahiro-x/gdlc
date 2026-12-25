@@ -67,6 +67,14 @@ jobs:
           done
           test "$(unzip -Z1 smoke/comic.cbz | sort | xargs)" = "ComicInfo.xml p1.avif p2.avif"
           unzip -p smoke/comic.cbz p1.avif | head -c 12 | grep -q ftypavif
+          # Second run: a cut-off AVIF is deleted, the good ones stay. Relies on libvips' error texts.
+          docker run --rm -v "$PWD/smoke:/data" gdlc bash -euc '
+            head -c 600 a.avif > cut.avif
+            touch -d "1 hour ago" cut.avif
+          '
+          docker run --rm -v "$PWD/smoke:/data" gdlc
+          test ! -e smoke/cut.avif
+          for f in a.avif b.avif Yoru_no.avif d/e.avif; do test -s "smoke/$f"; done
 
       - name: Push to GitHub Container Registry
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

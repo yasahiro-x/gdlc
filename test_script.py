@@ -517,6 +517,71 @@ size 4 5000
             with zipfile.ZipFile(self.dir / name) as z:
                 self.assertIn("p1.avif", z.namelist())
 
+    def test_only_provably_corrupt_avifs_are_deleted(self):
+        errors = {
+            "cut off": "heif: Invalid input: Unexpected end of file (2.100)",
+            "damaged": "heif: Invalid input: Unspecified: Corrupt frame detected (2.0)",
+            "not an image": "VipsForeignLoad: buffer is not in a known format",
+            "\0\0\0\x1cftypavis": "VipsForeignLoad: buffer is not in a known format",
+            "no memory": "heif: Memory allocation error: Security limit exceeded (6.1000)",
+        }
+
+        def load(data, *_, **__):
+            def avg():
+                if data.decode() in errors:
+                    raise script.pyvips.Error(errors[data.decode()])
+            return types.SimpleNamespace(width=1, height=1, avg=avg)
+
+        for name, data in (("good.avif", "good"), ("sub/cut.AVIF", "cut off"), ("damaged.avif", "damaged"),
+                           ("text.avif", "not an image"), ("animated.avif", "\0\0\0\x1cftypavis"),
+                           ("memory.avif", "no memory"), ("other.png", "damaged")):
+            self.make(name, data)
+        locked = self.make("locked.avif", "damaged")
+        real_read = Path.read_bytes
+
+        def read(path):
+            if path == locked:
+                raise PermissionError("locked")
+            return real_read(path)
+
+        with mock.patch.object(script.pyvips.Image, "new_from_buffer", load, create=True), \
+                mock.patch.object(Path, "read_bytes", read):
+            with mock.patch.object(script, "_STABLE_AGE_SECONDS", 60):
+                self.assertEqual(script.delete_corrupt_avifs(self.dir), 0)  # may still be downloading
+            self.assertEqual(script.delete_corrupt_avifs(self.dir), 3)
+        self.assertEqual(
+            sorted(self.files()), ["animated.avif", "good.avif", "locked.avif", "memory.avif", "other.png"])
+
+    def test_unopenable_images_are_deleted_only_if_format_is_unknown(self):
+        def fail(text):
+            raise script.pyvips.Error(text)
+
+        def load(data, *_):
+            if data != b"fine":
+                fail("buffer is not in a known format" if data != b"no memory" else "out of memory")
+
+        corrupt, locked, memory, heif, bmp, fine = files = [
+            self.make("corrupt.jpg", "junk"), self.make("locked.jpg", "junk"), self.make("memory.png", "no memory"),
+            self.make("heif.jpg", "\0\0\0\x1cftypavis"), self.make("bmp.jpg", "BM pixels"),
+            self.make("fine.webp", "fine"),
+        ]
+        real_read = Path.read_bytes
+
+        def read(path):
+            if path == locked:
+                raise PermissionError("locked")
+            return real_read(path)
+
+        # The threaded pass blames every file, as a locked or mixed-up one would be.
+        with mock.patch.object(script.pyvips.Image, "new_from_file",
+                               lambda p, **_: fail(f"{p} is not a known file format")), \
+                mock.patch.object(script.pyvips.Image, "new_from_buffer", load, create=True), \
+                mock.patch.object(Path, "read_bytes", read):
+            self.assertEqual(script.delete_image_files_of_specific_dimensions(files), 1)
+        self.assertFalse(corrupt.exists())
+        self.assertEqual(sorted(files), sorted([locked, memory, heif, bmp, fine]))  # still go on to conversion
+        self.assertTrue(all(f.exists() for f in files))
+
     def test_error_in_one_folder_does_not_stop_the_others(self):
         self.make("A/a.png")
         self.make("B/b.png")
@@ -539,7 +604,8 @@ class DiscordEmbedTests(unittest.TestCase):
         "images_converted": 4, "images_failed": 0, "images_old_bytes": 4000, "images_new_bytes": 1000,
         "videos_converted": 0, "videos_failed": 0, "videos_old_bytes": 0, "videos_new_bytes": 0,
         "archives_extracted": 0, "archives_skipped": 0, "filenames_sanitized": 0, "files_renamed": 4,
-        "part_files_deleted": 0, "empty_folders_deleted": 0, "folders_failed": 0, "duration_seconds": 162.4,
+        "part_files_deleted": 0, "empty_folders_deleted": 0, "corrupt_avifs_deleted": 0, "folders_failed": 0,
+        "duration_seconds": 162.4,
     }
 
     def test_clean_run_hides_zero_counts(self):

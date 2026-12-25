@@ -213,13 +213,41 @@ def _recently_modified(file: Path) -> bool:
     return True
 
 
-def _delete_if_placeholder(file: Path, width: int, height: int) -> bool:
-    """Deletes file if its pixel dimensions match, or if pyvips can't recognize its
-    format at all - the latter almost always means truncated/corrupt data (matches the
-    "is not a known file format" errors seen from zip entries with CRC/header errors),
-    not a merely awkward-but-valid image. Files that fail for any other reason (locked,
-    permission issue, OOM, unsupported-but-valid feature, etc.) are left alone, since
-    those aren't proof the file itself is bad. Returns whether it was deleted."""
+def _delete_if_corrupt(file: Path, decode, corrupt_errors: tuple[str, ...] = ()) -> bool:
+    """Deletes file if decode(its bytes) fails in a way that proves it corrupt: an unknown
+    format, or an error containing one of corrupt_errors. Any other failure (locked, out of
+    memory, unsupported feature) keeps it. Returns whether it was deleted.
+    Must not run alongside other pyvips work: libvips' error text is shared by all threads,
+    so another file's error could be taken for this one's."""
+    try:
+        if _recently_modified(file):
+            return False
+        # Read here, not in libvips: it reports a locked file as an unknown format.
+        data = file.read_bytes()
+        pyvips.Error("")  # creating one empties libvips' error text of earlier files' leftovers
+        try:
+            decode(data)
+            return False
+        except pyvips.Error as e:
+            error = str(e)
+        # Valid files the bundled libvips doesn't know: some HEIF/AVIF (e.g. animated), which
+        # have an ftyp box, and misnamed BMPs.
+        unsupported = data[4:8] == b"ftyp" or data[:2] == b"BM"
+        unknown = "not in a known format" in error and not unsupported
+        if not unknown and not any(message in error for message in corrupt_errors):
+            print(f"Can't check, keeping {file}: {error}")
+            return False
+        file.unlink()
+        print(f"Removed (corrupt): {file}")
+        return True
+    except Exception as e:
+        print(f"Error checking {file}: {e}")
+        return False
+
+
+def _delete_if_placeholder(file: Path, width: int, height: int) -> bool | None:
+    """Deletes file if its pixel dimensions match. Returns whether it was deleted, or None
+    if libvips can't open it. The error text is not used: see _delete_if_corrupt."""
     try:
         img = pyvips.Image.new_from_file(str(file))
         size = (img.width, img.height)
@@ -228,22 +256,8 @@ def _delete_if_placeholder(file: Path, width: int, height: int) -> bool:
             file.unlink()
             print(f"Removed (placeholder): {file}")
             return True
-    except pyvips.Error as e:
-        if "is not a known file format" not in str(e):
-            print(f"Error reading {file}: {e}")
-            return False
-        try:
-            age = time.time() - file.stat().st_mtime
-        except OSError:
-            return False
-        if age < _STABLE_AGE_SECONDS:
-            # Could just be mid-download rather than actually corrupt - leave it for a
-            # later run once it's had time to settle.
-            print(f"Skipping unrecognized format, modified {age:.0f}s ago (may still be writing): {file}")
-            return False
-        file.unlink()
-        print(f"Removed (corrupt, unrecognized format): {file}")
-        return True
+    except pyvips.Error:
+        return None
     except Exception as e:
         print(f"Error reading {file}: {e}")
     return False
@@ -252,22 +266,30 @@ def _delete_if_placeholder(file: Path, width: int, height: int) -> bool:
 def delete_image_files_of_specific_dimensions(
     files: list[Path], width: int = 1200, height: int = 630
 ) -> int:
-    """Deletes image files matching exact pixel dimensions. Mutates `files` in place,
+    """Deletes image files matching exact pixel dimensions, and corrupt ones. Mutates `files` in place,
     removing deleted entries so later stages don't try to touch them.
     Returns the count of deleted files."""
     total = len(files)
     print(f"Checking {total} images for {width}x{height} placeholders...")
     count = 0
     survivors = []
+    suspects = []
     with ThreadPoolExecutor(max_workers=WORKERS) as executor:
         future_to_file = {executor.submit(_delete_if_placeholder, f, width, height): f for f in files}
         for i, future in enumerate(as_completed(future_to_file), 1):
             if future.result():
                 count += 1
+            elif future.result() is None:
+                suspects.append(future_to_file[future])
             else:
                 survivors.append(future_to_file[future])
             if i % 200 == 0 or i == total:
                 print(f"  ...{i}/{total} images checked")
+    for file in suspects:  # one at a time, see _delete_if_corrupt
+        if _delete_if_corrupt(file, lambda data: pyvips.Image.new_from_buffer(data, "")):
+            count += 1
+        else:
+            survivors.append(file)
     files[:] = survivors  # in-place so callers' references (e.g. images[ext]) stay valid
     return count
 
@@ -860,6 +882,47 @@ def delete_part_files(path: Path, recursive: bool = True) -> int:
     return count
 
 
+# libvips/libheif errors that prove an AVIF's data is cut off or damaged. Any other error
+# (out of memory, unsupported feature, security limit) can come from a good file.
+_CORRUPT_AVIF_ERRORS = (
+    "Cannot read full meta box", "Unexpected end of file", "Insufficient input data",
+    "File size too small", "Corrupt frame detected",
+)
+
+
+def _decode_avif(data: bytes):
+    """Decodes every pixel of data; raises pyvips.Error if that fails."""
+    img = pyvips.Image.new_from_buffer(data, "", access="sequential", fail_on="truncated")
+    with _reserve(_ENCODE_BASE_BYTES + img.width * img.height * _ENCODE_BYTES_PER_PIXEL):
+        img.avg()  # opening reads only the header
+
+
+def _avif_decodes(file: Path) -> bool:
+    """False if file can't be read or decoded, for whatever reason."""
+    try:
+        _decode_avif(file.read_bytes())
+        return True
+    except Exception:
+        return False
+
+
+def delete_corrupt_avifs(path: Path) -> int:
+    """Deletes every corrupt .avif under path, including ones this run didn't create.
+    Returns the count of deleted files."""
+    files = build_file_index(path, {".avif"})[".avif"]
+    total = len(files)
+    print(f"Checking {total} avif files for corruption...")
+    suspects = []
+    with ThreadPoolExecutor(max_workers=WORKERS) as executor:
+        for i, (file, decodes) in enumerate(zip(files, executor.map(_avif_decodes, files)), 1):
+            if not decodes:
+                suspects.append(file)
+            if i % 200 == 0 or i == total:
+                print(f"  ...{i}/{total} avif files checked")
+    # One at a time, see _delete_if_corrupt.
+    return sum(_delete_if_corrupt(file, _decode_avif, _CORRUPT_AVIF_ERRORS) for file in suspects)
+
+
 def delete_empty_folders(path: Path) -> int:
     """Deletes empty directories, deepest-first so cascading removals are caught.
     Returns the count of deleted folders."""
@@ -964,6 +1027,7 @@ def _discord_embed(stats: dict) -> dict:
         (stats["filenames_sanitized"], "filenames sanitized"),
         (stats["files_renamed"], "renamed"),
         (stats["part_files_deleted"], ".part files deleted"),
+        (stats["corrupt_avifs_deleted"], "corrupt .avif files deleted"),
         (stats["empty_folders_deleted"], "empty folders removed"),
     ) if n)
     if housekeeping:
@@ -1079,6 +1143,10 @@ if __name__ == "__main__":
     archives_extracted, archives_skipped = unzip_files(curdir)
 
     totals = process_folders(curdir)
+
+    stage("Deleting corrupt .avif files")
+    totals["corrupt_avifs_deleted"] = delete_corrupt_avifs(curdir)
+
     image_results, video_results = totals.pop("image_results"), totals.pop("video_results")
 
     stage("Summarizing")

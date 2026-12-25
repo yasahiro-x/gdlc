@@ -19,15 +19,16 @@ Everything lives in `script.py`. The `__main__` block extracts archives across `
 | 2 | Fix non-UTF-8 names | `sanitize_filenames` | sequential |
 | 2b | Delete `.part` files | `delete_part_files` | sequential |
 | 3 | Index images | `build_file_index` | single walk |
-| 4 | Delete placeholders and corrupt images | `delete_image_files_of_specific_dimensions` | thread pool |
+| 4 | Delete placeholders and corrupt images | `delete_image_files_of_specific_dimensions` | thread pool, then suspects one at a time |
 | 5 | Images to AVIF | `convert_images_to_avif` | thread pool |
 | 5b | `.cbz` pages to AVIF | `convert_comic` | one comic at a time, pages in the thread pool |
 | 6 | Videos to WebM | `convert_and_delete_to_webm` | one file at a time |
 | 7 | Rename `.avif`/`.webp`/`.webm` | `rename_media_files` | sequential |
 | 8 | Remove empty folders | `delete_empty_folders` | sequential, deepest first |
+| 8b | Delete corrupt `.avif` files | `delete_corrupt_avifs` | thread pool, then suspects one at a time |
 | 9 | Summary and Discord report | `send_discord_report` | |
 
-Stages 1 and 9 run once. Stages 2 to 8 (`process_folder`) run in full for each top-level folder, including everything nested in it, before the next one starts:
+Stages 1, 8b and 9 run once. Stages 2 to 8 (`process_folder`) run in full for each top-level folder, including everything nested in it, before the next one starts:
 
 - Top-level names are sanitised once before the loop, because stage 2 does not rename the folder it is given.
 - Folders go in natural sort order. Symlinked folders are skipped.
@@ -40,7 +41,9 @@ The order matters:
 - Extraction runs first so extracted files go through every later stage. The archive list is built once, so an archive inside an archive waits for the next run.
 - Name sanitising runs after extraction, to catch bad names that came out of archives, and before the image and video stages, which would crash on them.
 - `.part` files are deleted before the media stages, so a folder holding only those is removed in stage 8. Ones changed in the last 60 s are skipped.
-- Stage 4 removes deleted entries from the list it is given (in place), so stage 5 never sees them.
+- Stage 4 removes deleted entries from the list it is given (in place), so stage 5 never sees them. It opens images in the thread pool; ones that fail go through `_delete_if_corrupt`, which stage 8b shares.
+- Stage 8b runs last, over all of `curdir`, and fully decodes every `.avif`, new or old. It deletes only on errors that prove missing or damaged data (`_CORRUPT_AVIF_ERRORS`, or an unknown format).
+- `_delete_if_corrupt` opens a suspect again, one file at a time, because libvips' error text is shared by all threads. It reads the file in Python first, because libvips reports a locked file as an unknown format. An unknown format with an `ftyp` box (HEIF/AVIF) or a BMP signature is kept: the bundled libvips can't open every valid one.
 - Renaming runs after conversion. It includes `.webp` for animations that were not converted.
 
 ## Output safety

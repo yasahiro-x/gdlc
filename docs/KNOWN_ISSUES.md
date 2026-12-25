@@ -7,6 +7,7 @@ State as of 2026-12-07. Several items are intended behaviour.
 - A `.partial` archive is not retried automatically; rename it back. Its extracted files are processed as usual.
 - Every `.part` file older than 60 s is deleted, including one a stopped download could have resumed.
 - Any genuine 1200x630 `.jpg`, `.png` or `.webp` is deleted.
+- A corrupt `.avif` is deleted even if it is only partly damaged and still shows some of the picture.
 - A GIF's pause on its last frame is shortened in the WebM.
 - A truncated GIF, or a truncated video whose container states no duration, is still converted and deleted if unchanged for 60 s. Do not run while something is writing to the folder.
 - WebP and JPEG sources are re-compressed lossily and the original is deleted.
@@ -22,8 +23,12 @@ State as of 2026-12-07. Several items are intended behaviour.
 - Skipped files (animated, over 16384 px, recently modified, with subtitles) count as failed in the report, which turns red.
 - A `.cbz` with pages that can't be converted (animated, oversized, damaged) has those pages tried again, and counted as failed, on every run.
 - A `.cbz` that is really another format (e.g. RAR), encrypted or damaged is left alone and counted as failed.
+- Every run decodes every `.avif` in the folder to find corrupt ones, which takes time on a large collection. AVIF pages inside a `.cbz` are not checked.
+- Corrupt `.avif` files are recognised by libvips' error texts. If those change, or the damage gives another error (some damaged headers do), the file is kept and logged.
+- A folder emptied by deleting its corrupt `.avif` files is removed on the next run.
+- A BMP misnamed as `.jpg`, `.png` or `.webp` is kept but can't be converted, so it counts as failed on every run.
 - Each `.cbz` needs temporary space for its pages inside the container.
-- Deleted placeholder and corrupt images are not counted in the report.
+- Placeholder and corrupt images deleted in stage 4 are not counted in the report; corrupt `.avif` files are.
 - An archive whose own name is not valid UTF-8 is printed before names are sanitised, which would likely stop the run with `UnicodeEncodeError`.
 - A failed rename in `sanitize_filenames` is not caught: it ends that top-level folder's processing, or the whole run if the name is directly in the target folder.
 - The exit code is 0 even if a folder was stopped by an error; check the log or the report.
