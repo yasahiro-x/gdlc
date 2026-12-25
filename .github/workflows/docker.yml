@@ -69,7 +69,8 @@ jobs:
           unzip -p smoke/comic.cbz p1.avif | head -c 12 | grep -q ftypavif
           # Second run: a cut-off AVIF is deleted, the good ones stay. Relies on libvips' error texts.
           docker run --rm -v "$PWD/smoke:/data" gdlc bash -euc '
-            head -c 600 a.avif > cut.avif
+            cd /data
+            head -c -100 a.avif > cut.avif
             touch -d "1 hour ago" cut.avif
           '
           docker run --rm -v "$PWD/smoke:/data" gdlc
